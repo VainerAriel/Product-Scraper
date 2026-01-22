@@ -181,6 +181,146 @@ class ProductScraper:
         self._url_normalization_cache[url] = normalized
         return normalized
     
+    def _extract_total_product_count(self, soup: BeautifulSoup) -> Optional[int]:
+        """
+        Try to extract total product count from page (e.g., "Showing 1-20 of 150 products").
+        
+        Returns:
+            Total product count if found, None otherwise
+        """
+        page_text = soup.get_text()
+        
+        # Look for common patterns
+        patterns = [
+            r'(\d+)\s+products?',  # "150 products"
+            r'showing\s+\d+\s+of\s+(\d+)',  # "Showing 20 of 150"
+            r'\d+\s*-\s*\d+\s+of\s+(\d+)',  # "1-20 of 150"
+            r'(\d+)\s+items?',  # "150 items"
+            r'total[:\s]+(\d+)',  # "Total: 150"
+        ]
+        
+        for pattern in patterns:
+            matches = re.findall(pattern, page_text, re.I)
+            if matches:
+                # Get the largest number (likely the total)
+                numbers = [int(m) for m in matches if m.isdigit()]
+                if numbers:
+                    return max(numbers)
+        
+        return None
+    
+    def _check_completeness(self, soup: BeautifulSoup, current_url: str) -> Optional[str]:
+        """
+        Check if we've found all products by looking for completeness indicators.
+        
+        Returns:
+            String with completeness information, or None if unclear
+        """
+        indicators = []
+        
+        # 1. Check for "last page" indicators
+        page_text = soup.get_text().lower()
+        
+        # Look for product count displays: "Showing X of Y", "X-Y of Z products", etc.
+        count_patterns = [
+            r'showing\s+(\d+)\s+of\s+(\d+)',
+            r'(\d+)\s*-\s*(\d+)\s+of\s+(\d+)',
+            r'(\d+)\s+of\s+(\d+)\s+products?',
+            r'(\d+)\s+/\s+(\d+)\s+products?',
+            r'page\s+\d+\s+of\s+(\d+)',
+        ]
+        
+        for pattern in count_patterns:
+            matches = re.findall(pattern, page_text, re.I)
+            if matches:
+                # Extract numbers
+                if isinstance(matches[0], tuple):
+                    nums = [int(n) for n in matches[0] if n.isdigit()]
+                    if len(nums) >= 2:
+                        shown = nums[0]
+                        total = nums[-1]
+                        if shown == total:
+                            indicators.append(f"All {total} products shown on this page")
+                        else:
+                            indicators.append(f"Showing {shown} of {total} products")
+        
+        # 2. Check for "last page" or "no more" indicators in pagination
+        pagination_text = ' '.join([elem.get_text().lower() for elem in 
+                                   soup.find_all(['a', 'span', 'button'], 
+                                                class_=re.compile(r'pagination|page|last', re.I))])
+        
+        if any(phrase in pagination_text for phrase in ['last page', 'no more', 'end of', 'final page']):
+            indicators.append("Last page indicator found")
+        
+        # 3. Check if there's a "next" button that's disabled
+        next_buttons = soup.find_all(['a', 'button'], 
+                                    string=re.compile(r'next|more|→', re.I),
+                                    class_=re.compile(r'disabled|inactive|current', re.I))
+        if next_buttons:
+            indicators.append("Next button is disabled (likely last page)")
+        
+        # 4. Check for highest page number in pagination
+        page_numbers = []
+        for link in soup.find_all('a', href=True):
+            href = link.get('href', '')
+            # Extract page numbers from URLs
+            page_match = re.search(r'[?&]page=(\d+)|/page/(\d+)', href, re.I)
+            if page_match:
+                page_num = int(page_match.group(1) or page_match.group(2))
+                page_numbers.append(page_num)
+            # Also check link text for page numbers
+            link_text = link.get_text(strip=True)
+            if link_text.isdigit() and int(link_text) > 0:
+                page_numbers.append(int(link_text))
+        
+        if page_numbers:
+            max_page = max(page_numbers)
+            # Check if current URL contains this max page number
+            current_page_match = re.search(r'[?&]page=(\d+)|/page/(\d+)', current_url, re.I)
+            if current_page_match:
+                current_page = int(current_page_match.group(1) or current_page_match.group(2))
+                if current_page >= max_page:
+                    indicators.append(f"On last page ({current_page}/{max_page})")
+        
+        # 5. Check for empty product containers (might indicate end)
+        product_containers = soup.find_all(attrs={'itemtype': re.compile(r'schema\.org/Product', re.I)})
+        if len(product_containers) == 0 and 'product' in page_text.lower():
+            # Page mentions products but has none - might be past the last page
+            indicators.append("No products found (possible end of catalog)")
+        
+        if indicators:
+            return "; ".join(indicators)
+        return None
+    
+    def normalize_listing_url(self, url: str) -> str:
+        """
+        Normalize listing/pagination URL while preserving page parameters
+        Removes tracking parameters but keeps pagination params (page, p, etc.)
+        """
+        parsed = urlparse(url)
+        
+        # Keep pagination and essential query parameters
+        query_params = parse_qs(parsed.query)
+        essential_params = {}
+        
+        # Keep pagination params
+        for key in ['page', 'p', 'offset', 'limit', 'per_page']:
+            if key in query_params:
+                essential_params[key] = query_params[key][0]
+        
+        # Rebuild URL with pagination params
+        normalized_query = urlencode(essential_params) if essential_params else ''
+        normalized = urlunparse((
+            parsed.scheme,
+            parsed.netloc,
+            parsed.path.rstrip('/'),  # Remove trailing slash
+            parsed.params,
+            normalized_query,
+            ''  # Remove fragment
+        ))
+        
+        return normalized
+    
     def _extract_response_text(self, response) -> str:
         """
         Extract text from Gemini API response, handling different response structures.
@@ -373,39 +513,47 @@ class ProductScraper:
         except Exception:
             return False
     
-    def _compact_schema(self, schema: Dict) -> str:
+    def _compact_schema(self, schema: Dict, prefix: str = "") -> str:
         """
         Convert schema dictionary to compact string format to save tokens.
+        Handles nested dictionaries recursively.
         
         Args:
             schema: Schema dictionary with field descriptions
+            prefix: Prefix for nested fields (e.g., "variants.")
             
         Returns:
-            Compact schema string (e.g., "product_name:str,price:num,currency:str")
+            Compact schema string (e.g., "product_name:str,price:num,variants.colors:arr")
         """
         compact_parts = []
-        type_mapping = {
-            'string': 'str',
-            'number': 'num',
-            'array': 'arr',
-            'object': 'obj'
-        }
         
         for field, description in schema.items():
-            # Extract type from description
-            desc_lower = description.lower()
-            if 'string' in desc_lower or 'str' in desc_lower:
-                field_type = 'str'
-            elif 'number' in desc_lower or 'numeric' in desc_lower or 'num' in desc_lower:
-                field_type = 'num'
-            elif 'array' in desc_lower or 'arr' in desc_lower:
-                field_type = 'arr'
-            elif 'object' in desc_lower or 'obj' in desc_lower:
-                field_type = 'obj'
-            else:
-                field_type = 'str'  # Default to string
+            field_name = f"{prefix}{field}" if prefix else field
             
-            compact_parts.append(f"{field}:{field_type}")
+            # Handle nested dictionaries (e.g., variants, specifications)
+            if isinstance(description, dict):
+                # Recursively process nested schema
+                nested_schema = self._compact_schema(description, prefix=f"{field_name}.")
+                compact_parts.append(nested_schema)
+            else:
+                # Extract type from description string
+                if isinstance(description, str):
+                    desc_lower = description.lower()
+                    if 'string' in desc_lower or 'str' in desc_lower:
+                        field_type = 'str'
+                    elif 'number' in desc_lower or 'numeric' in desc_lower or 'num' in desc_lower:
+                        field_type = 'num'
+                    elif 'array' in desc_lower or 'arr' in desc_lower:
+                        field_type = 'arr'
+                    elif 'object' in desc_lower or 'obj' in desc_lower:
+                        field_type = 'obj'
+                    else:
+                        field_type = 'str'  # Default to string
+                else:
+                    # Fallback for non-string descriptions
+                    field_type = 'obj'
+                
+                compact_parts.append(f"{field_name}:{field_type}")
         
         return ",".join(compact_parts)
     
@@ -590,6 +738,84 @@ class ProductScraper:
                     current_length += len(line) + 1
         
         return '\n'.join(result_parts)
+    
+    def _smart_truncate_html(self, html: str, max_length: int) -> str:
+        """
+        Intelligently truncate HTML while preserving structure.
+        Prioritizes keeping the beginning (most important product info) and truncates at tag boundaries.
+        More aggressive truncation to prevent API timeouts.
+        
+        Args:
+            html: HTML content to truncate
+            max_length: Maximum length allowed
+            
+        Returns:
+            Truncated HTML that preserves structure
+        """
+        if len(html) <= max_length:
+            return html
+        
+        # Strategy: Keep the beginning (most important product info is usually at the start)
+        # Try to truncate at a closing tag boundary to preserve HTML structure
+        # Use a wider search range to find better cut points
+        
+        # First, try to find a good truncation point near max_length
+        # Look for closing tags within a reasonable range (wider range for better matches)
+        search_start = max(0, max_length - 1000)  # Look back up to 1000 chars
+        search_end = min(len(html), max_length + 500)  # Look forward up to 500 chars
+        
+        best_cut = max_length
+        best_score = 0
+        
+        # Priority order for good cut points:
+        # 1. Closing tags of important sections (</section>, </div> with id/class)
+        # 2. Any closing tag (</div>, </section>, </p>, etc.)
+        # 3. End of attributes (>)
+        
+        # Look for closing tags (</div>, </section>, </p>, etc.) near the target length
+        for i in range(search_start, search_end):
+            if i >= len(html):
+                break
+            
+            # Check if we're at a closing tag boundary
+            if html[i:i+2] == '</':
+                # Find the end of this tag
+                tag_end = html.find('>', i)
+                if tag_end != -1:
+                    # Check what type of tag it is (prefer section/div endings)
+                    tag_content = html[i:tag_end+1]
+                    score = 100
+                    
+                    # Prefer important section endings
+                    if '</section>' in tag_content or '</div>' in tag_content:
+                        score = 200
+                    elif '</p>' in tag_content or '</article>' in tag_content:
+                        score = 150
+                    
+                    # Prefer cuts closer to max_length
+                    distance = abs(i - max_length)
+                    score = score - (distance // 10)  # Reduce score based on distance
+                    
+                    if score > best_score:
+                        best_score = score
+                        best_cut = tag_end + 1
+        
+        # If we found a good cut point, use it
+        if best_cut > search_start and best_cut < len(html):
+            truncated = html[:best_cut]
+            # Add a note that content was truncated
+            if not truncated.rstrip().endswith('</'):
+                truncated += '<!-- Content truncated for token efficiency -->'
+            return truncated
+        
+        # Fallback: just cut at max_length (but try to avoid cutting in the middle of a tag)
+        # Look backwards for the last '>' to ensure we're not in the middle of a tag
+        for i in range(max_length, max(0, max_length - 500), -1):
+            if html[i] == '>':
+                return html[:i+1] + '<!-- Content truncated for token efficiency -->'
+        
+        # Last resort: just cut at max_length
+        return html[:max_length] + '<!-- Content truncated -->'
         
     async def start_browser(self, headless=True):
         """Start Playwright browser"""
@@ -621,7 +847,14 @@ class ProductScraper:
         
         try:
             print(f"Loading {url}...")
-            await page.goto(url, wait_until='networkidle', timeout=30000)
+            # Get timeout from config or use default
+            try:
+                import config
+                timeout = getattr(config, 'PAGE_LOAD_TIMEOUT', 60000)  # Default 60s
+            except (ImportError, AttributeError):
+                timeout = int(os.getenv("PAGE_LOAD_TIMEOUT", "60000"))  # Default 60s
+            
+            await page.goto(url, wait_until='networkidle', timeout=timeout)
             
             # Wait for specific selector if provided
             if wait_for_selector:
@@ -642,6 +875,233 @@ class ProductScraper:
             
         finally:
             await page.close()
+    
+    def filter_html_for_product_detail(self, html: str, return_soup: bool = False) -> str | tuple[str, BeautifulSoup]:
+        """
+        Filter HTML for product detail pages - preserves ALL product-related content.
+        Much less aggressive than listing page filter - keeps descriptions, specs, reviews, FAQs, etc.
+        
+        Args:
+            html: Raw HTML content
+            return_soup: If True, returns tuple of (filtered_html, soup_object) to avoid re-parsing
+            
+        Returns:
+            Filtered HTML containing all product-related sections, or tuple (html, soup) if return_soup=True
+        """
+        soup = BeautifulSoup(html, 'html.parser')
+        original_size = len(html)
+        
+        # Remove scripts, styles, and comments (but keep structure)
+        for element in soup(['script', 'style', 'noscript', 'iframe', 'embed', 'object']):
+            element.decompose()
+        
+        # Remove HTML comments
+        for comment in soup.find_all(string=lambda text: isinstance(text, Comment)):
+            comment.extract()
+        
+        # Find product container FIRST - prioritize large containers that hold all product content
+        # We'll remove sidebars AFTER finding the container to avoid removing product content
+        product_container = None
+        
+        # Priority 1: Large product containers (these hold everything)
+        # Order matters - check largest containers first
+        large_container_selectors = [
+            '#content-body',  # OnlyRoses main product container (largest - includes everything)
+            '#main-body-copy',  # Main content wrapper
+            '#or17prod',  # OnlyRoses product wrapper (smaller - inside content-body)
+            '[id*="product-detail"]',  # Product detail containers
+            '[id*="product"]',  # Any product container
+            '[class*="product-detail"]',  # Product detail classes
+            '[class*="product"]',  # Any product class
+            '[data-product]',  # Elements with product data attributes
+        ]
+        
+        best_container = None
+        best_size = 0
+        
+        for selector in large_container_selectors:
+            try:
+                found = soup.select_one(selector)
+                if found:
+                    # Check if it has substantial content (at least 500 chars of text)
+                    text_content = found.get_text(strip=True)
+                    if len(text_content) > 500:  # Has substantial content
+                        # Keep the LARGEST container (most content)
+                        if len(text_content) > best_size:
+                            best_container = found
+                            best_size = len(text_content)
+                            print(f"  ✓ Found product container: {selector} ({len(text_content):,} chars)")
+            except Exception:
+                continue
+        
+        if best_container:
+            product_container = best_container
+        
+        # Priority 2: Main content areas
+        if not product_container:
+            for selector in ['main', '[role="main"]', '#main-content', '.main-content', '#main-body-copy', '.main-body-copy']:
+                try:
+                    found = soup.select_one(selector)
+                    if found:
+                        text_content = found.get_text(strip=True)
+                        if len(text_content) > 500:  # Has substantial content
+                            product_container = found
+                            print(f"  ✓ Found main content: {selector} ({len(text_content):,} chars)")
+                            break
+                except Exception:
+                    continue
+        
+        # Priority 3: Schema.org Product - but find the LARGEST parent container
+        if not product_container:
+            product_schema = soup.find(attrs={'itemtype': re.compile(r'schema\.org/Product', re.I)})
+            if product_schema:
+                # Walk up the tree to find the largest container
+                current = product_schema
+                best_container = product_schema
+                best_size = len(product_schema.get_text(strip=True))
+                
+                # Check parents up to body level
+                for _ in range(10):  # Max 10 levels up
+                    parent = current.find_parent(['div', 'section', 'article', 'main'])
+                    if not parent or parent.name == 'body':
+                        break
+                    parent_size = len(parent.get_text(strip=True))
+                    if parent_size > best_size:
+                        best_container = parent
+                        best_size = parent_size
+                    current = parent
+                
+                if best_size > 500:
+                    product_container = best_container
+                    print(f"  ✓ Found Schema.org container ({best_size:,} chars)")
+        
+        # If we found a product container, use it and ALL its children - NO filtering
+        if product_container:
+            # Keep the ENTIRE container with ALL its content - no filtering at all
+            # This preserves descriptions, specs, tabs, reviews, FAQs, everything
+            filtered_html = str(product_container)
+            found_specific_container = True
+            print(f"  ✓ Keeping entire product container ({len(filtered_html):,} chars) - NO filtering")
+        else:
+            # Fallback: remove sidebars/filters from body but keep everything else
+            body = soup.find('body') or soup
+            self._remove_sidebar_and_filters(body)
+            filtered_html = str(body)
+            found_specific_container = False
+        
+        # Re-parse for minimal cleanup only
+        filtered_soup = BeautifulSoup(filtered_html, 'html.parser')
+        size_before_related_removal = len(str(filtered_soup))
+        
+        # CRITICAL: Remove related/alternative products sections to avoid extracting wrong product
+        # These sections can confuse the AI into extracting from related products instead of the main product
+        # Be VERY specific - only remove sections that are clearly alternative/related product grids
+        # Don't remove anything that might be part of the main product (e.g., "related-blogs" is OK)
+        related_product_selectors = [
+            '#alternative-products',
+            '#alternative-products-grid',
+            '#alternative-products-title',
+            '.alternative-products',
+            '.alternative-products-grid',
+            '.related-products-grid',
+            '.similar-products-grid',
+            '[data-alternatives="true"]',  # Only if explicitly marked as alternatives
+            '[id="alternative-products"]',
+            '[id="alternative-products-grid"]'
+        ]
+        
+        removed_count = 0
+        # Get the root element to make sure we don't remove it
+        root_elem = filtered_soup.find() if filtered_soup.find() else None
+        root_id = id(root_elem) if root_elem else None
+        
+        for selector in related_product_selectors:
+            try:
+                for elem in filtered_soup.select(selector):
+                    if elem:
+                        # NEVER remove the root element (main product container)
+                        if id(elem) == root_id:
+                            continue
+                        
+                        # Double-check: only remove if it's clearly a product grid, not main product content
+                        elem_text = elem.get_text(strip=True).lower()
+                        # If it contains "similar products" or "alternative products", it's safe to remove
+                        if 'similar product' in elem_text or 'alternative product' in elem_text or 'related product' in elem_text:
+                            removed_count += 1
+                            elem.decompose()
+            except Exception:
+                pass
+        
+        if removed_count > 0:
+            print(f"  ✓ Removed {removed_count} related product section(s)")
+        
+        # When we found a specific product container, keep EVERYTHING - no filtering
+        # The container already has all product content (descriptions, specs, tabs, etc.)
+        if found_specific_container:
+            # NO filtering at all - just remove related products (already done above)
+            # Keep ALL content: descriptions, specs, tabs, reviews, FAQs, images, everything
+            filtered_html = str(filtered_soup)
+            size_after_related = len(filtered_html)
+            
+            # Only minimal whitespace cleanup (don't remove content)
+            filtered_html = re.sub(r'\s{4,}', ' ', filtered_html)  # Only compress 4+ spaces
+            
+            # Debug: warn if size dropped dramatically
+            if size_before_related_removal > 0:
+                reduction_after_related = ((size_before_related_removal - size_after_related) / size_before_related_removal * 100)
+                if reduction_after_related > 50:  # If more than 50% was removed
+                    print(f"  ⚠ Warning: {reduction_after_related:.1f}% reduction after removing related products - may have removed too much")
+        else:
+            # More aggressive filtering for fallback (body-level)
+            attrs_to_keep = ['class', 'id', 'href', 'src', 'alt', 'title', 'itemprop', 'itemscope', 'itemtype',
+                            'width', 'height', 'name', 'value', 'content', 'type', 'role', 'aria-label']
+            
+            elements_to_remove = []
+            for element in filtered_soup.find_all():
+                if element is None:
+                    continue
+                
+                has_text = bool(element.get_text(strip=True))
+                has_images = bool(element.find('img'))
+                has_links = bool(element.find('a'))
+                has_children = bool(element.find_all(['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'div', 'span', 'li', 'ul', 'ol', 'img', 'a', 'form', 'input', 'button', 'label', 'section']))
+                
+                if not has_text and not has_images and not has_links and not has_children:
+                    elements_to_remove.append(element)
+                    continue
+                
+                # Clean attributes for fallback case
+                if hasattr(element, 'attrs') and element.attrs is not None:
+                    try:
+                        data_attrs = [attr for attr in element.attrs.keys() if attr.startswith('data-')]
+                        attrs_to_keep_full = attrs_to_keep + data_attrs
+                        attrs_to_remove = [attr for attr in element.attrs if attr not in attrs_to_keep_full and not attr.startswith('data-')]
+                        for attr in attrs_to_remove:
+                            try:
+                                if any(track in attr.lower() for track in ['analytics', 'gtm', 'ga-', 'fb-', 'tracking']):
+                                    del element[attr]
+                            except Exception:
+                                continue
+                    except Exception:
+                        continue
+            
+            for element in elements_to_remove:
+                try:
+                    element.decompose()
+                except Exception:
+                    pass
+            
+            filtered_html = str(filtered_soup)
+            filtered_html = re.sub(r'\s{3,}', ' ', filtered_html)
+            filtered_html = re.sub(r'>\s{2,}<', '> <', filtered_html)
+        
+        final_size = len(filtered_html)
+        reduction = ((original_size - final_size) / original_size * 100) if original_size > 0 else 0
+        print(f"✓ HTML filtered for detail page: {original_size:,} → {final_size:,} chars ({reduction:.1f}% reduction)")
+        
+        if return_soup:
+            return filtered_html, BeautifulSoup(filtered_html, 'html.parser')
+        return filtered_html
     
     def filter_html_for_products(self, html: str, return_soup: bool = False) -> str | tuple[str, BeautifulSoup]:
         """
@@ -750,7 +1210,13 @@ class ProductScraper:
         filtered_soup = BeautifulSoup(filtered_html, 'html.parser')
         
         # Remove empty elements and clean attributes in a single pass
-        attrs_to_keep_base = ['class', 'id', 'href', 'src', 'alt', 'title', 'data-product-id', 'data-sku', 'data-id', 'data-price', 'data-name']
+        # Keep more attributes if we found a specific container (likely product detail page)
+        if found_specific_container:
+            attrs_to_keep_base = ['class', 'id', 'href', 'src', 'alt', 'title', 'itemprop', 'itemscope', 'itemtype',
+                                 'data-product-id', 'data-sku', 'data-id', 'data-price', 'data-name', 'data-code',
+                                 'data-colour', 'data-size', 'data-image', 'data-stock', 'data-product', 'data-category']
+        else:
+            attrs_to_keep_base = ['class', 'id', 'href', 'src', 'alt', 'title', 'data-product-id', 'data-sku', 'data-id', 'data-price', 'data-name']
         elements_to_remove = []
         
         # If we found a specific product container, be less aggressive with filtering
@@ -813,14 +1279,20 @@ class ProductScraper:
             except Exception:
                 pass
         
-        # More aggressive whitespace cleanup
-        filtered_html = re.sub(r'\s+', ' ', str(filtered_soup))
-        filtered_html = re.sub(r'>\s+<', '><', filtered_html)
-        # Remove spaces between tags and text
-        filtered_html = re.sub(r'>\s+([^<])', r'>\1', filtered_html)
-        filtered_html = re.sub(r'([^>])\s+<', r'\1<', filtered_html)
-        # Remove multiple spaces
-        filtered_html = re.sub(r' {2,}', ' ', filtered_html)
+        # Whitespace cleanup - less aggressive if we found a specific container
+        if found_specific_container:
+            # Minimal cleanup to preserve structure
+            filtered_html = re.sub(r'\s{3,}', ' ', str(filtered_soup))  # Only compress 3+ spaces
+            filtered_html = re.sub(r'>\s{2,}<', '> <', filtered_html)  # Preserve single space
+        else:
+            # More aggressive cleanup for general content
+            filtered_html = re.sub(r'\s+', ' ', str(filtered_soup))
+            filtered_html = re.sub(r'>\s+<', '><', filtered_html)
+            # Remove spaces between tags and text
+            filtered_html = re.sub(r'>\s+([^<])', r'>\1', filtered_html)
+            filtered_html = re.sub(r'([^>])\s+<', r'\1<', filtered_html)
+            # Remove multiple spaces
+            filtered_html = re.sub(r' {2,}', ' ', filtered_html)
         
         final_size = len(filtered_html)
         reduction = ((original_size - final_size) / original_size * 100) if original_size > 0 else 0
@@ -1057,6 +1529,69 @@ JSON only."""
         
         return all_products
     
+    def _extract_url_pattern(self, url: str) -> str:
+        """
+        Extract a URL pattern from a URL for pattern-based filtering.
+        Converts specific URLs to patterns (e.g., /info/abc -> /info/*)
+        
+        Args:
+            url: Full URL
+            
+        Returns:
+            URL pattern string (e.g., '/info/*', '/category/roses/*')
+        """
+        parsed = urlparse(url)
+        path_parts = [p for p in parsed.path.strip('/').split('/') if p]  # Remove empty parts
+        
+        # If path has 2+ parts, create pattern with first part as wildcard
+        # e.g., /info/abc -> /info/*, /info/abc/xyz -> /info/*
+        if len(path_parts) >= 2:
+            pattern = '/' + path_parts[0] + '/*'
+        elif len(path_parts) == 1:
+            # Single part - check if it looks like a category/listing page
+            # If it has hyphens (product-like), don't create pattern (too specific)
+            # If it's a single word, use as pattern
+            if '-' in path_parts[0]:
+                # Looks like a product name, don't create pattern
+                pattern = '/' + path_parts[0]
+            else:
+                # Single word category, create pattern
+                pattern = '/' + path_parts[0] + '/*'
+        else:
+            # Root or empty
+            pattern = '/'
+        
+        return pattern
+    
+    def _matches_blacklisted_pattern(self, url: str, blacklist: Dict[str, int]) -> bool:
+        """
+        Check if a URL matches any blacklisted pattern.
+        
+        Args:
+            url: URL to check
+            blacklist: Dictionary of patterns and their failure counts
+            
+        Returns:
+            True if URL matches a blacklisted pattern
+        """
+        pattern = self._extract_url_pattern(url)
+        
+        # Check if this exact pattern is blacklisted
+        if pattern in blacklist and blacklist[pattern] >= 2:
+            return True
+        
+        # Also check if any parent pattern is blacklisted
+        # e.g., if /info/* is blacklisted, /info/abc/xyz should also be skipped
+        parsed = urlparse(url)
+        path_parts = parsed.path.strip('/').split('/')
+        
+        for i in range(1, len(path_parts) + 1):
+            parent_pattern = '/' + '/'.join(path_parts[:i]) + '/*'
+            if parent_pattern in blacklist and blacklist[parent_pattern] >= 2:
+                return True
+        
+        return False
+    
     async def discover_product_urls(
         self,
         start_url: str,
@@ -1079,11 +1614,37 @@ JSON only."""
         base_domain = f"{urlparse(start_url).scheme}://{urlparse(start_url).netloc}"
         visited_listing_pages: Set[str] = set()
         page_count = 0
+        consecutive_empty_pages = 0  # Track consecutive pages with no products
+        max_consecutive_empty = 3  # Stop if 3 consecutive pages have no products
+        last_page_soup = None  # Store last page for total count check
+        
+        # Pattern-based blacklist: track URL patterns that consistently have no products
+        # Format: {pattern: failure_count}
+        # Example: {'/info/*': 3} means 3 pages from /info/* had no products
+        pattern_blacklist: Dict[str, int] = {}
+        pattern_failure_threshold = 2  # Blacklist pattern after 2 consecutive failures
+        
+        # Track how many URLs from each pattern are in the queue
+        # Prevents queue from being flooded with URLs from bad patterns
+        pattern_queue_counts: Dict[str, int] = {}
+        max_urls_per_pattern = 5  # Max URLs from same pattern in queue at once
         
         print(f"\n🔍 Starting crawl from: {start_url}")
         
+        # If starting from a product detail page, try to find home/category pages first
+        # Check if start_url looks like a product page (has product in path, not a category)
+        start_path = urlparse(start_url).path.strip('/')
+        if start_path and '-' in start_path and len(start_path.split('/')) == 1:
+            # Likely a product page - try to find home/category links
+            print("  ℹ️  Starting from product page - will look for category/listing pages...")
+        
         while pages_to_visit and page_count < max_pages:
             current_url = pages_to_visit.pop(0)
+            
+            # Check if URL matches a blacklisted pattern BEFORE processing
+            if self._matches_blacklisted_pattern(current_url, pattern_blacklist):
+                print(f"  ⊘ Skipping blacklisted URL from queue: {current_url}")
+                continue
             
             if current_url in visited_listing_pages:
                 continue
@@ -1091,14 +1652,64 @@ JSON only."""
             visited_listing_pages.add(current_url)
             page_count += 1
             
+            # Decrement pattern queue count when we visit a page
+            current_pattern = self._extract_url_pattern(current_url)
+            if current_pattern in pattern_queue_counts and pattern_queue_counts[current_pattern] > 0:
+                pattern_queue_counts[current_pattern] -= 1
+            
             print(f"\n📄 Crawling page {page_count}/{max_pages}: {current_url}")
             
             try:
                 html = await self.scrape_page(current_url, wait_for_selector)
                 soup = BeautifulSoup(html, 'html.parser')
+                last_page_soup = soup  # Store for final completeness check
                 
-                # Find all product links
-                # Look for links that point to product detail pages
+                products_found_this_page = 0
+                
+                # Find all product links using multiple detection methods
+                # Method 1: Schema.org Product microdata (most reliable)
+                # Look for links with itemprop="url" within Product schema
+                for product_container in soup.find_all(attrs={'itemtype': re.compile(r'schema\.org/Product', re.I)}):
+                    # First priority: links with itemprop="url" (most reliable)
+                    product_url_links = product_container.find_all('a', attrs={'itemprop': 'url'}, href=True)
+                    for link in product_url_links:
+                        href = link.get('href', '')
+                        full_url = urljoin(base_domain, href)
+                        normalized_url = self.normalize_product_url(full_url)
+                        
+                        # Validate it's actually a product URL
+                        path_parts = urlparse(normalized_url).path.strip('/').split('/')
+                        first_part = path_parts[0].lower() if path_parts else ''
+                        non_product_indicators = ['', 'my', 'account', 'loyalty', 'wishlist', 'cart', 'checkout',
+                                                  'stores', 'store', 'contact', 'help', 'faq', 'about', 'blog']
+                        
+                        if (normalized_url not in product_urls and 
+                            base_domain in normalized_url and
+                            first_part not in non_product_indicators and
+                            len(path_parts) > 0):
+                            product_urls.add(normalized_url)
+                            products_found_this_page += 1
+                            if len(product_urls) % 10 == 0:
+                                print(f"  ✓ Found {len(product_urls)} products so far...")
+                    
+                    # Second priority: any links within product containers (if no itemprop="url" found)
+                    if not product_url_links:
+                        all_links_in_product = product_container.find_all('a', href=True)
+                        for link in all_links_in_product:
+                            href = link.get('href', '')
+                            # Skip if it's clearly not a product page (filters, categories, etc.)
+                            if any(skip in href.lower() for skip in ['/category/', '/filter', '/search', '/cart', '/checkout', '/account', '/login', '/register', '/stores', '/store', '/contact', '/help', '/faq', '/terms', '/privacy', '/cookie']):
+                                continue
+                            full_url = urljoin(base_domain, href)
+                            normalized_url = self.normalize_product_url(full_url)
+                            # Skip if already added
+                            if normalized_url not in product_urls and base_domain in normalized_url:
+                                product_urls.add(normalized_url)
+                                products_found_this_page += 1
+                                if len(product_urls) % 10 == 0:
+                                    print(f"  ✓ Found {len(product_urls)} products so far...")
+                
+                # Method 2: Pattern-based detection (fallback for sites without Schema.org)
                 product_link_patterns = [
                     r'/product/',
                     r'/prod',
@@ -1111,31 +1722,371 @@ JSON only."""
                     href = link.get('href', '')
                     full_url = urljoin(base_domain, href)
                     
-                    # Check if it's a product link
+                    # Skip if already found via Schema.org method
+                    normalized_url = self.normalize_product_url(full_url)
+                    if normalized_url in product_urls:
+                        continue
+                    
+                    # Check if it's a product link by pattern
                     if any(pattern in href.lower() for pattern in product_link_patterns):
-                        # Normalize URL to avoid duplicates
-                        normalized_url = self.normalize_product_url(full_url)
-                        
                         if normalized_url not in product_urls and base_domain in normalized_url:
                             product_urls.add(normalized_url)
-                            if len(product_urls) % 10 == 0:  # Print every 10th product
+                            products_found_this_page += 1
+                            if len(product_urls) % 10 == 0:
                                 print(f"  ✓ Found {len(product_urls)} products so far...")
-                    
-                    # Check for pagination links (next page)
-                    link_text = link.get_text(strip=True).lower()
-                    if any(word in link_text for word in ['next', 'more', '>', '→']) and 'page' in href.lower():
-                        next_url = urljoin(base_domain, href)
-                        if next_url not in visited_listing_pages and base_domain in next_url:
-                            pages_to_visit.append(next_url)
-                            print(f"  → Found next page: {next_url}")
                 
-                # Also look for pagination in common patterns
-                for pagination_link in soup.find_all(['a', 'button'], class_=re.compile(r'next|pagination|page', re.I)):
-                    href = pagination_link.get('href') or ''
-                    if href:
+                # Method 3: Find products in product grid/list containers (even without Schema.org)
+                # Look for common product container classes/IDs
+                product_containers = soup.find_all(['div', 'article', 'section'], 
+                                                  class_=re.compile(r'product|item|card', re.I))
+                for container in product_containers:
+                    # Skip if it's already a Schema.org product (already processed)
+                    if container.find(attrs={'itemtype': re.compile(r'schema\.org/Product', re.I)}):
+                        continue
+                    
+                    # Find links in this container
+                    links = container.find_all('a', href=True)
+                    for link in links:
+                        href = link.get('href', '')
+                        # Skip navigation links
+                        if any(skip in href.lower() for skip in ['/category/', '/filter', '/search', '/cart', '/checkout', '/account', '/login', '/register', '/blog', '/about', '/stores', '/store', '/contact', '/help', '/faq', '/terms', '/privacy', '/cookie']):
+                            continue
+                        
+                        full_url = urljoin(base_domain, href)
+                        normalized_url = self.normalize_product_url(full_url)
+                        
+                        # STRICT filtering: Only accept URLs that look like product pages
+                        path_parts = urlparse(normalized_url).path.strip('/').split('/')
+                        
+                        # Skip if it's clearly NOT a product page
+                        non_product_indicators = [
+                            '',  # Home page
+                            'my', 'account', 'loyalty', 'wishlist', 'cart', 'checkout',
+                            'stores', 'store', 'contact', 'help', 'faq', 'about', 'blog',
+                            'terms', 'privacy', 'cookie', 'search', 'login', 'register',
+                            'category', 'categories', 'collection', 'collections', 'shop'
+                        ]
+                        
+                        # Check if first path part is a non-product indicator
+                        first_part = path_parts[0].lower() if path_parts else ''
+                        if first_part in non_product_indicators:
+                            continue
+                        
+                        # Products should have descriptive names (usually 2+ words or specific patterns)
+                        # Skip very short paths that are likely navigation
+                        if len(path_parts) == 0 or (len(path_parts) == 1 and len(first_part) < 5):
+                            continue
+                        
+                        # Must be on the same domain
+                        if base_domain not in normalized_url:
+                            continue
+                        
+                        # Must not already be in our lists
+                        if normalized_url in product_urls or normalized_url in visited_listing_pages:
+                            continue
+                        
+                        # Additional check: URL should have product-like characteristics
+                        # (contains product name patterns, not just single words)
+                        is_likely_product = (
+                            len(path_parts) >= 1 and
+                            '-' in normalized_url or len(path_parts) >= 2  # Products usually have hyphens or multiple path parts
+                        )
+                        
+                        if is_likely_product:
+                            product_urls.add(normalized_url)
+                            products_found_this_page += 1
+                            if len(product_urls) % 10 == 0:
+                                print(f"  ✓ Found {len(product_urls)} products so far...")
+                
+                # Print summary for this page
+                print(f"  📦 Found {products_found_this_page} products on this page (total: {len(product_urls)})")
+                
+                # Track consecutive empty pages and pattern failures
+                if products_found_this_page == 0:
+                    consecutive_empty_pages += 1
+                    
+                    # Track pattern failure
+                    url_pattern = self._extract_url_pattern(current_url)
+                    if url_pattern not in pattern_blacklist:
+                        pattern_blacklist[url_pattern] = 0
+                    pattern_blacklist[url_pattern] += 1
+                    
+                    # Blacklist pattern if it fails multiple times
+                    if pattern_blacklist[url_pattern] >= pattern_failure_threshold:
+                        print(f"  🚫 Blacklisting pattern '{url_pattern}' ({pattern_blacklist[url_pattern]} failures)")
+                        # Remove all matching URLs from the queue to save time
+                        initial_queue_size = len(pages_to_visit)
+                        pages_to_visit = [url for url in pages_to_visit 
+                                         if not self._matches_blacklisted_pattern(url, {url_pattern: pattern_blacklist[url_pattern]})]
+                        removed_count = initial_queue_size - len(pages_to_visit)
+                        if removed_count > 0:
+                            print(f"  🗑️  Removed {removed_count} matching URLs from queue")
+                    
+                    if consecutive_empty_pages >= max_consecutive_empty:
+                        print(f"  ⚠️  {consecutive_empty_pages} consecutive pages with no products - may have reached end of catalog")
+                        # Don't stop immediately, but warn
+                else:
+                    consecutive_empty_pages = 0  # Reset counter if we found products
+                    # Reset pattern failure count if we found products (pattern is good)
+                    url_pattern = self._extract_url_pattern(current_url)
+                    if url_pattern in pattern_blacklist:
+                        pattern_blacklist[url_pattern] = 0  # Reset failure count
+                
+                # Check for completeness indicators
+                completeness_info = self._check_completeness(soup, current_url)
+                if completeness_info:
+                    print(f"  ℹ️  Completeness: {completeness_info}")
+                
+                # Comprehensive pagination and navigation discovery
+                pagination_links_found = 0
+                # Method 1: Find pagination containers and extract all links
+                pagination_selectors = [
+                    '.pagination', '.pager', '.page-numbers', '.paging',
+                    '[class*="pagination"]', '[class*="pager"]', '[class*="page-numbers"]',
+                    '[id*="pagination"]', '[id*="pager"]',
+                    'nav[aria-label*="pagination"]', 'nav[aria-label*="Pagination"]'
+                ]
+                
+                for selector in pagination_selectors:
+                    try:
+                        pagination_container = soup.select_one(selector)
+                        if pagination_container:
+                            for pagination_link in pagination_container.find_all('a', href=True):
+                                href = pagination_link.get('href', '')
+                                link_text = pagination_link.get_text(strip=True).lower()
+                                
+                                # Skip if it's clearly not a pagination link
+                                if any(skip in href.lower() for skip in ['/cart', '/checkout', '/account', '/login', '/register', '/contact']):
+                                    continue
+                                
+                                # Accept numbered pages, next, previous, etc.
+                                is_pagination = (
+                                    link_text.isdigit() or  # Numbered pages (1, 2, 3)
+                                    any(word in link_text for word in ['next', 'previous', 'prev', 'more', 'load more', '>', '→', '<', '←', 'first', 'last']) or
+                                    'page' in href.lower() or
+                                    re.search(r'[?&]page=\d+', href) or  # Query param pagination
+                                    re.search(r'/page/\d+', href)  # URL path pagination
+                                )
+                                
+                                if is_pagination:
+                                    next_url = urljoin(base_domain, href)
+                                    normalized_next = self.normalize_listing_url(next_url)
+                                    if (normalized_next not in visited_listing_pages and 
+                                        base_domain in normalized_next and
+                                        not self._matches_blacklisted_pattern(normalized_next, pattern_blacklist)):
+                                        
+                                        # Check pattern queue limit
+                                        url_pattern = self._extract_url_pattern(normalized_next)
+                                        if url_pattern not in pattern_queue_counts:
+                                            pattern_queue_counts[url_pattern] = 0
+                                        
+                                        if pattern_queue_counts[url_pattern] < max_urls_per_pattern:
+                                            pages_to_visit.append(normalized_next)
+                                            pattern_queue_counts[url_pattern] = pattern_queue_counts.get(url_pattern, 0) + 1
+                                            pagination_links_found += 1
+                                            if pagination_links_found <= 5:  # Only print first few to avoid spam
+                                                print(f"  → Found pagination link: {normalized_next} (text: '{link_text}')")
+                    except Exception:
+                        continue
+                
+                # Method 2: Find all links and check for pagination indicators
+                for link in soup.find_all('a', href=True):
+                    href = link.get('href', '')
+                    link_text = link.get_text(strip=True).lower()
+                    
+                    # Skip if already processed or not relevant
+                    if any(skip in href.lower() for skip in ['/cart', '/checkout', '/account', '/login', '/register', '/contact', '/about', '/terms']):
+                        continue
+                    
+                    # Check for pagination indicators
+                    is_pagination = (
+                        # Text-based indicators
+                        (any(word in link_text for word in ['next', 'previous', 'prev', 'more', 'load more', '>', '→', '<', '←', 'first', 'last']) and 
+                         ('page' in href.lower() or 'p=' in href.lower() or '/page/' in href.lower())) or
+                        # Numbered pagination (standalone numbers that are likely page numbers)
+                        (link_text.isdigit() and int(link_text) > 0 and int(link_text) < 1000 and 
+                         ('page' in href.lower() or 'p=' in href.lower() or '/page/' in href.lower())) or
+                        # Query parameter pagination
+                        re.search(r'[?&](page|p)=\d+', href, re.I) or
+                        # URL path pagination
+                        re.search(r'/page/\d+', href, re.I)
+                    )
+                    
+                    if is_pagination:
                         next_url = urljoin(base_domain, href)
-                        if next_url not in visited_listing_pages and base_domain in next_url:
-                            pages_to_visit.append(next_url)
+                        normalized_next = self.normalize_listing_url(next_url)
+                        if (normalized_next not in visited_listing_pages and 
+                            base_domain in normalized_next and
+                            not self._matches_blacklisted_pattern(normalized_next, pattern_blacklist)):
+                            
+                            # Check pattern queue limit
+                            url_pattern = self._extract_url_pattern(normalized_next)
+                            if url_pattern not in pattern_queue_counts:
+                                pattern_queue_counts[url_pattern] = 0
+                            
+                            if pattern_queue_counts[url_pattern] < max_urls_per_pattern:
+                                pages_to_visit.append(normalized_next)
+                                pattern_queue_counts[url_pattern] = pattern_queue_counts.get(url_pattern, 0) + 1
+                                pagination_links_found += 1
+                                if pagination_links_found <= 5:  # Only print first few to avoid spam
+                                    print(f"  → Found pagination: {normalized_next}")
+                
+                # Method 3: Look for category/subcategory links (breadcrumbs, navigation menus)
+                # This helps discover different product categories - be VERY aggressive
+                category_indicators = ['category', 'collection', 'shop', 'browse', 'catalog', 'products', 'product', 'rose', 'roses']
+                skip_pages = ['/stores', '/store', '/contact', '/help', '/faq', '/terms', '/privacy', '/cookie', '/about', '/blog', '/my', '/account', '/loyalty', '/wishlist', '/cart', '/checkout', '/search']
+                
+                # Look in navigation menus, main nav, breadcrumbs, headers, footers
+                nav_selectors = [
+                    'nav', '[role="navigation"]', '.navigation', '.nav', '.main-nav', '.menu', 
+                    '.breadcrumb', '.breadcrumbs', 'header nav', 'header', 'footer',
+                    '[class*="nav"]', '[class*="menu"]', '[class*="category"]', '[class*="collection"]'
+                ]
+                nav_containers = []
+                for selector in nav_selectors:
+                    try:
+                        found = soup.select(selector)
+                        nav_containers.extend(found)
+                    except:
+                        continue
+                
+                # Also check all links on the page (be comprehensive)
+                all_links_to_check = []
+                for nav in nav_containers:
+                    all_links_to_check.extend(nav.find_all('a', href=True))
+                
+                # If we didn't find many nav links, check ALL links on the page
+                if len(all_links_to_check) < 10:
+                    all_links_to_check = soup.find_all('a', href=True)
+                
+                seen_urls = set()  # Track to avoid duplicates
+                for link in all_links_to_check:
+                    href = link.get('href', '')
+                    if not href:
+                        continue
+                    
+                    link_text = link.get_text(strip=True).lower()
+                    
+                    # Skip if it's a non-product page
+                    if any(skip in href.lower() for skip in skip_pages):
+                        continue
+                    
+                    # Skip if it's already a discovered product
+                    full_url = urljoin(base_domain, href)
+                    normalized_url = self.normalize_listing_url(full_url)
+                    
+                    # Skip if already seen or in our lists
+                    if normalized_url in seen_urls or normalized_url in product_urls or normalized_url in visited_listing_pages:
+                        continue
+                    seen_urls.add(normalized_url)
+                    
+                    # Check if it's a category/collection/listing page link
+                    path_parts = urlparse(normalized_url).path.strip('/').split('/')
+                    first_part = path_parts[0].lower() if path_parts else ''
+                    
+                    # More permissive: accept if it looks like a listing/category page
+                    is_category = (
+                        base_domain in normalized_url and
+                        normalized_url not in visited_listing_pages and
+                        # Has category indicators OR
+                        (any(indicator in href.lower() for indicator in category_indicators) or
+                         # OR looks like a listing page (1-3 path parts, descriptive name)
+                         (1 <= len(path_parts) <= 3 and 
+                          first_part not in ['', 'my', 'account', 'loyalty', 'wishlist', 'cart', 'checkout'] and
+                          # Not a single word that's too short (likely navigation)
+                          not (len(path_parts) == 1 and len(first_part) < 4)))
+                    )
+                    
+                    if is_category:
+                        # Check if URL matches a blacklisted pattern
+                        if self._matches_blacklisted_pattern(normalized_url, pattern_blacklist):
+                            if pagination_links_found <= 15:
+                                print(f"  ⊘ Skipped (blacklisted pattern): {normalized_url}")
+                            continue
+                        
+                        # Check pattern queue limit
+                        url_pattern = self._extract_url_pattern(normalized_url)
+                        if url_pattern not in pattern_queue_counts:
+                            pattern_queue_counts[url_pattern] = 0
+                        
+                        if pattern_queue_counts[url_pattern] >= max_urls_per_pattern:
+                            if pagination_links_found <= 15:
+                                print(f"  ⊘ Skipped (pattern queue limit): {normalized_url} (pattern: {url_pattern})")
+                            continue
+                        
+                        pages_to_visit.append(normalized_url)
+                        pattern_queue_counts[url_pattern] = pattern_queue_counts.get(url_pattern, 0) + 1
+                        pagination_links_found += 1
+                        if pagination_links_found <= 15:  # Print more to see what's being found
+                            print(f"  → Found category/collection: {normalized_url}")
+                
+                # Method 4: Find home page and main category links (especially important when starting from product page)
+                # Look for logo/home links
+                home_links = soup.find_all('a', href=True, 
+                                         class_=re.compile(r'logo|home|brand', re.I))
+                for link in home_links:
+                    href = link.get('href', '')
+                    if href in ['/', base_domain, base_domain + '/']:
+                        home_url = base_domain + '/'
+                        normalized_home = self.normalize_listing_url(home_url)
+                        if normalized_home not in visited_listing_pages and normalized_home not in pages_to_visit:
+                            pages_to_visit.append(normalized_home)
+                            pagination_links_found += 1
+                            print(f"  → Found home page: {normalized_home}")
+                
+                # Method 5: Find related products, "shop by", category sections on product pages
+                # Look for common product-related sections
+                related_sections = soup.find_all(['section', 'div'], 
+                                                class_=re.compile(r'related|recommended|similar|category|collection|shop-by|browse', re.I))
+                for section in related_sections:
+                    links = section.find_all('a', href=True)
+                    for link in links:
+                        href = link.get('href', '')
+                        if not href or any(skip in href.lower() for skip in skip_pages):
+                            continue
+                        
+                        full_url = urljoin(base_domain, href)
+                        normalized_url = self.normalize_listing_url(full_url)
+                        
+                        if (normalized_url not in seen_urls and 
+                            normalized_url not in product_urls and 
+                            normalized_url not in visited_listing_pages and
+                            base_domain in normalized_url):
+                            
+                            path_parts = urlparse(normalized_url).path.strip('/').split('/')
+                            first_part = path_parts[0].lower() if path_parts else ''
+                            
+                            # Add if it looks like a product or category page
+                            if (first_part not in ['', 'my', 'account', 'loyalty'] and
+                                len(path_parts) >= 1):
+                                # Check if URL matches a blacklisted pattern
+                                if self._matches_blacklisted_pattern(normalized_url, pattern_blacklist):
+                                    if pagination_links_found <= 20:
+                                        print(f"  ⊘ Skipped (blacklisted pattern): {normalized_url}")
+                                    continue
+                                
+                                # Check pattern queue limit
+                                url_pattern = self._extract_url_pattern(normalized_url)
+                                if url_pattern not in pattern_queue_counts:
+                                    pattern_queue_counts[url_pattern] = 0
+                                
+                                if pattern_queue_counts[url_pattern] >= max_urls_per_pattern:
+                                    if pagination_links_found <= 20:
+                                        print(f"  ⊘ Skipped (pattern queue limit): {normalized_url}")
+                                    continue
+                                
+                                pages_to_visit.append(normalized_url)
+                                pattern_queue_counts[url_pattern] = pattern_queue_counts.get(url_pattern, 0) + 1
+                                pagination_links_found += 1
+                                seen_urls.add(normalized_url)
+                                if pagination_links_found <= 20:
+                                    print(f"  → Found related/category link: {normalized_url}")
+                
+                # Print pagination summary
+                if pagination_links_found > 0:
+                    print(f"  🔗 Found {pagination_links_found} pagination/navigation links (queue size: {len(pages_to_visit)})")
+                else:
+                    print(f"  ⚠ No navigation links found - may need to start from a category/listing page")
                 
                 await asyncio.sleep(1)  # Be respectful
                 
@@ -1143,7 +2094,59 @@ JSON only."""
                 print(f"  ⚠ Error crawling {current_url}: {e}")
                 continue
         
-        print(f"\n✓ Discovered {len(product_urls)} unique product URLs")
+        # Final completeness assessment
+        print(f"\n{'='*60}")
+        print(f"✓ Discovery Complete")
+        print(f"{'='*60}")
+        print(f"📊 Summary:")
+        print(f"  • Pages crawled: {page_count}")
+        print(f"  • Products found: {len(product_urls)}")
+        print(f"  • Pages remaining in queue: {len(pages_to_visit)}")
+        if consecutive_empty_pages > 0:
+            print(f"  • Consecutive empty pages at end: {consecutive_empty_pages}")
+        
+        # Show blacklisted patterns
+        blacklisted_patterns = {pattern: count for pattern, count in pattern_blacklist.items() if count >= pattern_failure_threshold}
+        if blacklisted_patterns:
+            print(f"\n🚫 Blacklisted Patterns (skipped to avoid useless pages):")
+            for pattern, failures in sorted(blacklisted_patterns.items(), key=lambda x: x[1], reverse=True):
+                print(f"  • {pattern}: {failures} failures")
+        
+        # Try to get total product count from last page
+        total_count = None
+        if last_page_soup:
+            total_count = self._extract_total_product_count(last_page_soup)
+            if total_count:
+                print(f"  • Total products on site (from page): {total_count}")
+                if len(product_urls) >= total_count:
+                    print(f"  ✅ Found {len(product_urls)} products, site shows {total_count} - likely complete!")
+                elif len(product_urls) < total_count:
+                    missing = total_count - len(product_urls)
+                    print(f"  ⚠️  Found {len(product_urls)} products, but site shows {total_count} total - {missing} may be missing")
+        
+        # Completeness indicators
+        completeness_warnings = []
+        if len(pages_to_visit) > 0:
+            completeness_warnings.append(f"⚠️  {len(pages_to_visit)} pages still in queue (may have more products)")
+        if page_count >= max_pages:
+            completeness_warnings.append(f"⚠️  Reached max_pages limit ({max_pages}) - may not have found all products")
+        if len(product_urls) == 0:
+            completeness_warnings.append("❌ No products found - check if product detection is working")
+        if consecutive_empty_pages >= max_consecutive_empty:
+            completeness_warnings.append(f"⚠️  {consecutive_empty_pages} consecutive empty pages - likely reached end of catalog")
+        
+        if completeness_warnings:
+            print(f"\n⚠️  Completeness Warnings:")
+            for warning in completeness_warnings:
+                print(f"  {warning}")
+        else:
+            print(f"\n✅ Completeness Check:")
+            print(f"  • All discovered pages have been crawled")
+            print(f"  • No pages remaining in queue")
+            if page_count < max_pages:
+                print(f"  • Did not hit max_pages limit ({page_count} < {max_pages})")
+        
+        print(f"{'='*60}\n")
         return list(product_urls)
     
     def extract_text_content(self, html: str = None, soup: BeautifulSoup = None) -> str:
@@ -1203,24 +2206,42 @@ JSON only."""
                             seen_text.add(text)
                             seen_text_normalized.add(text_normalized)
                     
-                    # Images (critical for products) - compact format, truncate long URLs
+                    # Images (critical for products) - extract from multiple sources
                     elif elem_name == 'img':
-                        src = elem.get('src', '') or elem.get('data-src', '') or elem.get('data-lazy-src', '')
-                        alt = elem.get('alt', '')
-                        if src:
+                        # Try multiple sources for image URL (prioritize actual URLs over placeholders)
+                        src = (elem.get('data-product-image') or 
+                               elem.get('data-image') or 
+                               elem.get('data-src') or 
+                               elem.get('data-lazy-src') or 
+                               elem.get('src') or '')
+                        
+                        # Skip placeholder/data URIs
+                        if src and not src.startswith('data:image'):
+                            # Also check srcset for high-res images
+                            srcset = elem.get('srcset', '')
+                            if srcset:
+                                # Extract first URL from srcset (usually highest quality)
+                                srcset_urls = re.findall(r'(https?://[^\s,]+)', srcset)
+                                if srcset_urls:
+                                    src = srcset_urls[0]  # Use highest quality from srcset
+                            
                             # Truncate very long URLs (keep domain + path, remove query params if too long)
-                            if len(src) > 150:
+                            if len(src) > 200:
                                 try:
                                     parsed = urlparse(src)
                                     src_short = f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
-                                    if len(src_short) > 150:
-                                        src_short = src_short[:147] + "..."
+                                    if len(src_short) > 200:
+                                        src_short = src_short[:197] + "..."
                                     src = src_short
                                 except:
-                                    src = src[:147] + "..."
-                            if src not in seen_text:
+                                    src = src[:197] + "..."
+                            
+                            if src and src not in seen_text:
                                 text_parts.append(f"IMG:{src}")  # Compact prefix
                                 seen_text.add(src)
+                        
+                        # Extract alt text
+                        alt = elem.get('alt', '')
                         if alt and alt not in seen_text and len(alt) > 3:
                             # Only add alt if it's meaningful (not just filename)
                             if not alt.endswith(('.jpg', '.png', '.gif', '.webp', '.jpeg')):
@@ -1299,11 +2320,21 @@ JSON only."""
             except Exception:
                 pass
             
-            # Get data attributes (critical structured data) - compact format
+            # Get data attributes (critical structured data) - capture ALL product data attributes
             try:
-                # More efficient: single find_all with lambda (faster than multiple calls)
-                data_attrs = ['data-product-id', 'data-sku', 'data-price', 'data-name']
-                data_elems = soup.find_all(lambda tag: any(tag.get(attr) for attr in data_attrs), limit=8)
+                # Find ALL elements with data-* attributes (not just a few)
+                # This captures colors, sizes, images, prices, etc.
+                data_elems = soup.find_all(lambda tag: any(attr.startswith('data-') for attr in (tag.attrs or {}).keys()), limit=50)
+                
+                # Important data attributes to extract
+                important_data_attrs = [
+                    'data-product-id', 'data-sku', 'data-code', 'data-id',
+                    'data-price', 'data-size-price', 'data-name', 'data-product',
+                    'data-colour', 'data-color', 'data-size', 'data-image', 
+                    'data-product-image', 'data-stock', 'data-category',
+                    'data-colours', 'data-sizes', 'data-images', 'data-reviews',
+                    'data-set-colour-name', 'data-set-size-name', 'data-set-product-image'
+                ]
                 
                 # Deduplicate by element
                 seen_elems = set()
@@ -1313,15 +2344,25 @@ JSON only."""
                     seen_elems.add(id(elem))
                     
                     attrs_info = []
-                    for attr in ['data-product-id', 'data-sku', 'data-price', 'data-name']:
-                        try:
+                    # Check all data attributes, prioritize important ones
+                    for attr in elem.attrs.keys():
+                        if attr.startswith('data-'):
                             val = elem.get(attr)
-                            if val:
-                                # Use short attribute names
-                                short_attr = attr.replace('data-', '').replace('product-', 'p').replace('name', 'n')
-                                attrs_info.append(f"{short_attr}={val}")
-                        except Exception:
-                            continue
+                            if val and str(val).strip():
+                                # Use short attribute names for important attrs
+                                if attr in important_data_attrs:
+                                    short_attr = attr.replace('data-', '').replace('product-', 'p').replace('set-', '').replace('colour', 'col').replace('color', 'col')
+                                    # Truncate very long values
+                                    val_str = str(val)
+                                    if len(val_str) > 100:
+                                        val_str = val_str[:97] + "..."
+                                    attrs_info.append(f"{short_attr}={val_str}")
+                                elif len(attrs_info) < 5:  # Limit to avoid bloat
+                                    # Include a few other data attrs
+                                    short_attr = attr.replace('data-', '')
+                                    val_str = str(val)[:50]  # Truncate
+                                    attrs_info.append(f"{short_attr}={val_str}")
+                    
                     if attrs_info:
                         data_str = "D:" + "|".join(attrs_info)  # Compact format
                         if data_str not in seen_text:
@@ -1457,6 +2498,24 @@ JSON only."""
         try:
             html = await self.scrape_page(product_url, wait_for_selector)
             
+            # Validate that this is actually a product page (not a store/contact/etc page)
+            soup_check = BeautifulSoup(html, 'html.parser')
+            is_product_page = (
+                soup_check.find(attrs={'itemtype': re.compile(r'schema\.org/Product', re.I)}) or
+                soup_check.select_one('#or17prod, [id*="product-detail"], [class*="product-detail"], [data-product]') or
+                'product' in soup_check.get_text().lower()[:500]  # Quick check in first 500 chars
+            )
+            
+            # Skip if it's clearly not a product page
+            skip_indicators = ['/stores', '/store', '/contact', '/help', '/faq', '/terms', '/privacy']
+            if any(indicator in product_url.lower() for indicator in skip_indicators):
+                print(f"  ⚠ Skipping non-product page: {product_url}")
+                return {'url': normalized_url, 'error': 'Not a product page'}
+            
+            if not is_product_page:
+                print(f"  ⚠ Warning: Page doesn't appear to be a product page: {product_url}")
+                # Continue anyway - might be a false negative
+            
             # Check content cache
             cache_key = f"detail_{normalized_url}"
             if cache_key in self._filtered_content_cache:
@@ -1469,58 +2528,104 @@ JSON only."""
                     # but if it does, we'll need to re-scrape
                     print("⚠ Warning: Cached content but no HTML cache available")
             else:
-                # Filter HTML and get soup object (avoid re-parsing)
-                filtered_html, soup = self.filter_html_for_products(html, return_soup=True)
+                # Filter HTML for product detail page (preserves all product content)
+                filtered_html, soup = self.filter_html_for_product_detail(html, return_soup=True)
                 
                 # Extract structured data (JSON-LD, microdata) - critical for accuracy
                 structured_data = self._extract_structured_data(soup)
                 
-                # Extract text content using soup (avoid re-parsing)
-                text_content = self.extract_text_content(soup=soup)
+                # For product detail pages, use HTML instead of text to preserve ALL data attributes
+                # Text extraction loses critical product data (colors, sizes, images, prices in data-* attributes)
+                # Check config for preference (default: use HTML for detail pages)
+                try:
+                    import config
+                    use_html_for_details = getattr(config, 'USE_HTML_FOR_PRODUCT_DETAILS', True)  # Default: True
+                except (ImportError, AttributeError):
+                    use_html_for_details = os.getenv("USE_HTML_FOR_PRODUCT_DETAILS", "true").lower() == "true"
                 
-                # Store filtered HTML for fallback if text extraction fails
+                if use_html_for_details:
+                    # Use filtered HTML - preserves all data attributes, structure, colors, sizes, etc.
+                    content = filtered_html
+                    content_type = "HTML"
+                    print("✓ Using HTML for product detail (preserves all data attributes)")
+                else:
+                    # Fallback to text extraction (less accurate, loses data attributes)
+                    content = self.extract_text_content(soup=soup)
+                    content_type = "text"
+                    print("⚠ Using text extraction (may lose some product data)")
+                
+                # Store filtered HTML for fallback
                 self._filtered_html_cache = getattr(self, '_filtered_html_cache', {})
                 self._filtered_html_cache[cache_key] = filtered_html
                 
-                # Apply smart prioritization to ensure critical fields are never lost
+                # Apply length limits based on content type
                 try:
                     import config
                     enable_prioritization = getattr(config, 'ENABLE_SMART_PRIORITIZATION', True)
-                    max_length = getattr(config, 'MAX_TEXT_CONTENT_LENGTH', 15000)
+                    if use_html_for_details:
+                        max_length = getattr(config, 'MAX_HTML_LENGTH_FOR_AI', 50000)  # Higher for HTML
+                    else:
+                        max_length = getattr(config, 'MAX_TEXT_CONTENT_LENGTH', 50000)
                 except (ImportError, AttributeError):
                     enable_prioritization = os.getenv("ENABLE_SMART_PRIORITIZATION", "true").lower() == "true"
-                    max_length = int(os.getenv("MAX_TEXT_CONTENT_LENGTH", "15000"))
-                original_length = len(text_content)
-                if len(text_content) > max_length and enable_prioritization:
-                    text_content = self._prioritize_content(text_content, max_length, is_listing=False)
-                    print(f"✓ Content prioritized: {original_length:,} → {len(text_content):,} chars")
-                elif len(text_content) > max_length:
-                    # Fallback to simple truncation if prioritization disabled
-                    text_content = text_content[:max_length] + "..."
-                    print(f"⚠ Content truncated: {original_length:,} → {max_length:,} chars")
+                    if use_html_for_details:
+                        max_length = int(os.getenv("MAX_HTML_LENGTH_FOR_AI", "50000"))
+                    else:
+                        max_length = int(os.getenv("MAX_TEXT_CONTENT_LENGTH", "50000"))
+                
+                original_length = len(content)
+                
+                # For detail pages, only prioritize if content is REALLY long (2x max)
+                if len(content) > max_length * 2 and enable_prioritization:
+                    if use_html_for_details:
+                        # Smart HTML truncation: preserve structure, keep beginning (most important product info)
+                        content = self._smart_truncate_html(content, max_length)
+                        print(f"✓ HTML smart truncated (very long): {original_length:,} → {len(content):,} chars")
+                    else:
+                        content = self._prioritize_content(content, max_length, is_listing=False)
+                        print(f"✓ Content prioritized (very long): {original_length:,} → {len(content):,} chars")
+                elif len(content) > max_length:
+                    extended_limit = int(max_length * 1.2)  # Allow 20% more
+                    if len(content) <= extended_limit:
+                        print(f"✓ Content within extended limit: {original_length:,} chars ({content_type})")
+                    elif enable_prioritization:
+                        if use_html_for_details:
+                            # Smart HTML truncation for moderately long content
+                            content = self._smart_truncate_html(content, max_length)
+                            print(f"✓ HTML smart truncated: {original_length:,} → {len(content):,} chars")
+                        else:
+                            content = self._prioritize_content(content, max_length, is_listing=False)
+                            print(f"✓ Content prioritized: {original_length:,} → {len(content):,} chars ({content_type})")
+                    else:
+                        if use_html_for_details:
+                            content = self._smart_truncate_html(content, max_length)
+                            print(f"⚠ HTML smart truncated: {original_length:,} → {len(content):,} chars")
+                        else:
+                            content = content[:max_length] + "..."
+                            print(f"⚠ Content truncated: {original_length:,} → {max_length:,} chars ({content_type})")
                 else:
-                    print(f"✓ Content extracted: {original_length:,} chars")
+                    print(f"✓ Content extracted: {original_length:,} chars ({content_type}, within limit: {max_length:,})")
                 
                 # Cache the result
-                self._filtered_content_cache[cache_key] = (text_content, structured_data)
+                self._filtered_content_cache[cache_key] = (content, structured_data)
             
-            text_content, structured_data = self._filtered_content_cache[cache_key]
+            content, structured_data = self._filtered_content_cache[cache_key]
             
-            # If text extraction returned empty, fallback to filtered HTML
-            if not text_content or len(text_content.strip()) == 0:
-                print("⚠ Text extraction returned empty, using filtered HTML as fallback")
+            # If content is empty, fallback to filtered HTML
+            if not content or len(content.strip()) == 0:
+                print("⚠ Content extraction returned empty, using filtered HTML as fallback")
                 # Get filtered HTML from cache if available
                 self._filtered_html_cache = getattr(self, '_filtered_html_cache', {})
                 if cache_key in self._filtered_html_cache:
-                    text_content = self._filtered_html_cache[cache_key][:15000]
+                    content = self._filtered_html_cache[cache_key][:50000]
                 elif 'html' in locals():
                     # Re-filter to get HTML as last resort (only if html is available)
-                    filtered_html, _ = self.filter_html_for_products(html, return_soup=False)
-                    text_content = filtered_html[:15000]
+                    filtered_html, _ = self.filter_html_for_product_detail(html, return_soup=False)
+                    content = filtered_html[:50000]
                 else:
                     # No HTML available - this is a problem, but we'll try with empty content
                     print("⚠ Warning: No HTML available for fallback, using empty content")
-                    text_content = "No content available"
+                    content = "No content available"
             
             # Use compact schema to save tokens
             compact_schema = self._compact_schema(detail_schema)
@@ -1531,21 +2636,52 @@ JSON only."""
                 # Use compact JSON (no spaces, minimal formatting)
                 structured_data_str = f"\nStructured:{json.dumps(structured_data, separators=(',', ':'), ensure_ascii=False)}\n"
             
+            # Store original content and settings for fallback (before prompt generation)
+            original_content = content
+            original_use_html = use_html_for_details
+            
+            # Determine content type for prompt
+            content_type_hint = "HTML" if len(content) > 1000 and '<' in content[:100] else "text"
+            
             # More concise prompt to save tokens - emphasize using structured data
             prompt = f"""Extract product. JSON only.
 
 Fields:{compact_schema}
 {structured_data_str}Rules:
+- CRITICAL: Extract ONLY the MAIN product, NOT related/similar products
 - Use Structured data FIRST if available (most accurate)
-- Extract ALL fields from content
-- Price/currency: Extract from Structured data or content
-- Description: Full text, NO DUPLICATES. If same text appears multiple times, use it ONCE only
-- Categories/tags/features: Extract from Structured data or content
+- Product name: REQUIRED - Use data-name attribute (e.g., data-name="Infinite Rose Silver Palacio"), or h1/h2, or meta name="name"
+- SKU: REQUIRED - Use data-code from main container (e.g., data-code="IN-SILVER-PALACIO")
+- Product ID: Extract from data-product or data-i attribute
+- Price: REQUIRED - Extract from data-price or data-size-price (numeric, e.g., 320), then #or17prod-price, then Structured data
+- Currency: REQUIRED - Extract from data-cur (e.g., "GBP"), or price text (£=GBP, $=USD, €=EUR)
+- Price display: Formatted price with symbol (e.g., "£320.00") from #or17prod-price
+- Tax info: Extract VAT/tax info (e.g., "inc. 20% VAT") from price-tax elements
+- Images: REQUIRED - Extract ALL from data-product-image, data-image, srcset, img src. Main image + gallery_images array. Skip data URIs.
+- Availability: Extract from stock status, data-stock, or availability text
+- Stock count: Extract from data-stock attribute if available
+- Product type: Extract from data-category or description (Infinite, Classic, etc)
+- Category: Extract from data-category attribute
+- Variants.colors: REQUIRED array - Extract from labels with data-colour, data-name, data-code, data-image, data-stock. Each color: {{name, code, image_url, stock, availability}}
+- Variants.sizes: REQUIRED array - Extract from labels with data-size, data-name, data-code, data-price. Each size: {{name, code, price, currency, stock, availability}}
+- Description: REQUIRED - Full text from about/specs tabs, NO DUPLICATES
+- Short description: Brief summary from meta description or first paragraph
+- Specifications.dimensions: Extract from description text (e.g., "10\" x 10\" x 16\"") or structured data
+- Specifications.materials: Extract vase material, rose type from description
+- Specifications.rose_count: Extract from size names (e.g., "Up to 20 Roses")
+- Specifications.vase_info: Extract vase description if applicable
+- Features: REQUIRED array - Extract from feature sections (handwritten card, same-day delivery, timed delivery, etc)
+- Reviews.count: Extract from data-reviews attribute
+- Reviews.average_rating: Extract if available
+- FAQs count: Extract from data-faqs attribute
+- Delivery locations: Extract from delivery text (e.g., "UK, London, Qatar")
+- Delivery options: Extract delivery features (same-day, timed delivery)
+- Gallery images: REQUIRED array - All unique image URLs from srcset, data-image, img src
 - Remove duplicate sentences/paragraphs from description
-- null if truly missing
+- null ONLY if field is truly missing after checking all sources
 
-Content:
-{text_content}
+Content ({content_type_hint}):
+{content}
 
 JSON only."""
             
@@ -1581,6 +2717,55 @@ JSON only."""
                     
                 except Exception as e:
                     error_msg = str(e)
+                    
+                    # Check if it's a timeout error and content is very large - try text extraction fallback
+                    is_timeout = ("504" in error_msg or "timeout" in error_msg.lower() or 
+                                 "timed out" in error_msg.lower() or "DeadlineExceeded" in str(type(e)))
+                    
+                    if is_timeout and original_use_html and len(original_content) > 35000:
+                        # HTML is too large and causing timeouts - fallback to text extraction
+                        print(f"⚠ Timeout with large HTML ({len(original_content):,} chars), falling back to text extraction...")
+                        try:
+                            # Get filtered HTML from cache and extract text
+                            self._filtered_html_cache = getattr(self, '_filtered_html_cache', {})
+                            if cache_key in self._filtered_html_cache:
+                                html_for_text = self._filtered_html_cache[cache_key]
+                            else:
+                                html_for_text = original_content
+                            
+                            # Re-parse HTML and extract text
+                            soup = BeautifulSoup(html_for_text, 'html.parser')
+                            content = self.extract_text_content(soup=soup)
+                            
+                            # Re-apply length limits for text
+                            if len(content) > max_length:
+                                content = self._prioritize_content(content, max_length, is_listing=False)
+                            
+                            # Rebuild prompt with text content (use same prompt structure)
+                            prompt = f"""Extract product. JSON only.
+
+Fields:{compact_schema}
+{structured_data_str}Rules:
+- CRITICAL: Extract ONLY the MAIN product, NOT related/similar products
+- Use Structured data FIRST if available (most accurate)
+- Extract ALL fields from content
+- Variants.colors: REQUIRED array - Extract from D: data-colour, data-name, data-code, data-image, data-stock attributes
+- Variants.sizes: REQUIRED array - Extract from D: data-size, data-name, data-code, data-price attributes
+- Images: REQUIRED - Extract from IMG: prefixes or data-image attributes
+- Price: REQUIRED - Extract from P: prefix, data-price, or visible text
+- null ONLY if field is truly missing
+
+Content (text):
+{content}
+
+JSON only."""
+                            
+                            # Retry with text extraction (don't count as failed attempt)
+                            print(f"Retrying with text extraction ({len(content):,} chars)...")
+                            continue
+                        except Exception as fallback_error:
+                            print(f"⚠ Fallback to text extraction also failed: {fallback_error}")
+                            # Continue with normal retry logic
                     
                     # Check if it's a quota/rate limit error - switch model
                     if self._is_quota_error(e):
@@ -1650,11 +2835,21 @@ JSON only."""
         )
         
         if not product_urls:
-            print("⚠ No product URLs found. Trying to extract from listing page...")
-            # Fallback: extract from listing page
-            products = await self.scrape_products(start_url, listing_schema, wait_for_selector)
-            product_urls = [self.normalize_product_url(p.get('url')) for p in products if p.get('url')]
-            product_urls = list(set(product_urls))  # Remove duplicates
+            print("⚠ No product URLs found from initial discovery.")
+            print("⚠ This might be a product detail page. Will still crawl navigation links to find all products...")
+            # Even if it's a product detail page, we should still discover other products via navigation
+            # The discovery function should have found navigation links, but if it didn't, 
+            # we'll try to extract products from the page itself as a fallback
+            try:
+                # Try to extract products from the page (might be a listing page)
+                products = await self.scrape_products(start_url, listing_schema, wait_for_selector)
+                extracted_urls = [self.normalize_product_url(p.get('url')) for p in products if p.get('url')]
+                if extracted_urls:
+                    product_urls = list(set(extracted_urls))
+                    print(f"✓ Found {len(product_urls)} product URLs from page extraction")
+            except Exception as e:
+                print(f"⚠ Error extracting products from page: {e}")
+                # Continue with empty list - will scrape the start_url as a detail page if needed
         
         if not product_urls:
             print("❌ No product URLs to scrape")

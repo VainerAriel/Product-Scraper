@@ -35,7 +35,7 @@ BROWSER_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.
 # ============================================================================
 
 # Starting URL (category/listing page to start scraping from)
-START_URL = "https://www.raymondsflowershop.com"
+START_URL = "https://www.only-roses.co.uk"
 
 # Optional CSS selector to wait for before extracting content
 # Useful if pages load content dynamically
@@ -48,24 +48,24 @@ WAIT_FOR_SELECTOR = None
 
 # Maximum number of listing pages to crawl
 # Set to a lower number for testing, higher for full crawl
-MAX_LISTING_PAGES = 2  # Recommended: 100 for full crawl, 2-5 for testing
+MAX_LISTING_PAGES = 100  # Recommended: 100 for full crawl, 2-5 for testing
 
 # Maximum number of product detail pages to scrape concurrently
 # Higher = faster but more resource-intensive and may trigger rate limits
 # Lower = slower but more respectful to the server
-MAX_CONCURRENT_PRODUCTS = 5  # Recommended: 3-10 depending on server capacity
+MAX_CONCURRENT_PRODUCTS = 3  # Recommended: 3-10 depending on server capacity
 
 # Maximum total number of products to scrape (for testing)
 # Set to None or 0 to scrape all products found
 # Set to a number (e.g., 5) to limit scraping for testing
-MAX_PRODUCTS_TO_SCRAPE = 5  # Set to None for unlimited, or a number like 5 for testing
+MAX_PRODUCTS_TO_SCRAPE = 3  # Set to None for unlimited, or a number like 5 for testing
 
 # ============================================================================
 # TIMEOUTS AND DELAYS
 # ============================================================================
 
 # Page load timeout (milliseconds)
-PAGE_LOAD_TIMEOUT = 30000  # 30 seconds
+PAGE_LOAD_TIMEOUT = 60000  # 60 seconds (increased for slow-loading pages)
 
 # Selector wait timeout (milliseconds)
 SELECTOR_WAIT_TIMEOUT = 15000  # 15 seconds
@@ -95,12 +95,14 @@ MAX_RETRIES = 3
 RETRY_BACKOFF_BASE = 2
 
 # Maximum HTML length to send to AI (characters)
-# Larger = more context but more tokens/cost
-# Smaller = less context but cheaper/faster
-MAX_HTML_LENGTH_FOR_AI = 20000  # 20k characters
+# Larger = more context but more tokens/cost and higher timeout risk
+# Smaller = less context but cheaper/faster and more reliable
+# For product detail pages, balance between completeness and API reliability
+MAX_HTML_LENGTH_FOR_AI = 40000  # 40k characters (reduced from 50k to prevent timeouts)
 
 # Maximum text content length for product detail extraction (characters)
-MAX_TEXT_CONTENT_LENGTH = 15000  # 15k characters
+# Increased significantly to preserve all product details
+MAX_TEXT_CONTENT_LENGTH = 50000  # 50k characters (for detail pages - much more content)
 
 # Content prioritization settings
 # When content exceeds max length, prioritize critical fields
@@ -115,6 +117,11 @@ PRIORITIZE_CRITICAL_FIELDS = True  # Always preserve critical fields (name, pric
 # Use text extraction for listing pages (much more token-efficient)
 # Text extraction is ~3-5x more token-efficient than HTML
 USE_TEXT_EXTRACTION_FOR_LISTINGS = True  # Recommended: True for 60-70% token savings
+
+# Use HTML for product detail pages (preserves all data attributes)
+# HTML preserves data-price, data-colour, data-size, data-image, etc.
+# Text extraction loses these critical product attributes
+USE_HTML_FOR_PRODUCT_DETAILS = True  # Recommended: True to preserve all product data
 
 # ============================================================================
 # OUTPUT CONFIGURATION
@@ -144,28 +151,79 @@ LISTING_SCHEMA = {
 }
 
 # Comprehensive schema for product detail pages
-# Modify these fields based on what information you want to extract
+# Optimized to capture all available data from HTML efficiently
 DETAIL_SCHEMA = {
-    "product_name": "string - full product title",
-    "price": "number - numeric price value",
-    "currency": "string - currency code",
-    "sku": "string - product SKU or ID",
-    "main_image_url": "string - main product image URL",
-    "gallery_images": "array of strings - all product image URLs",
-    "availability": "string - in stock, out of stock, pre-order, etc",
-    "description": "string - full detailed product description",
-    "short_description": "string - brief summary if available",
-    "specifications": "object - product specifications (dimensions, weight, materials, etc)",
-    "features": "array of strings - product features or highlights",
-    "reviews": "object - review information if available (rating, count, etc)",
-    "categories": "array of strings - product categories",
-    "tags": "array of strings - product tags",
-    "related_products": "array of strings - URLs of related products if available",
+    # Core product identification
+    "product_name": "string - full product title from data-name or h1/h2",
+    "sku": "string - product SKU from data-code (e.g., IN-SILVER-PALACIO)",
+    "product_id": "string - internal product ID from data-product or data-i",
+    "url": "string - product detail page URL",
+    
+    # Pricing
+    "price": "number - base price from data-price (numeric, e.g., 320)",
+    "currency": "string - currency code from data-cur (e.g., GBP)",
+    "price_display": "string - formatted price with symbol (e.g., £320.00)",
+    "tax_info": "string - VAT/tax information (e.g., inc. 20% VAT)",
+    
+    # Images
+    "main_image_url": "string - primary product image from data-product-image",
+    "gallery_images": "array of strings - all product image URLs from srcset, data-image, img src",
+    
+    # Availability
+    "availability": "string - stock status (In Stock, Currently unavailable, etc)",
+    "stock_count": "number - stock quantity if available from data-stock",
+    
+    # Product type and category
+    "product_type": "string - product type (Infinite, Classic, etc) from data-category or description",
+    "category": "string - main category from data-category",
+    "categories": "array of strings - all categories/tags",
+    "collection": "string - product collection name if applicable",
+    
+    # Variants - structured data
+    "variants": {
+        "colors": "array of objects - color variants, each with: name (string), code (string from data-code), image_url (string from data-image), stock (number from data-stock), availability (string)",
+        "sizes": "array of objects - size variants, each with: name (string), code (string from data-code), price (number from data-price), currency (string), stock (number), availability (string)"
+    },
+    
+    # Descriptions
+    "description": "string - full detailed product description from about/specs tabs",
+    "short_description": "string - brief summary from meta description or first paragraph",
+    
+    # Specifications - structured
+    "specifications": {
+        "dimensions": "string or object - product dimensions (e.g., 10\" x 10\" x 16\" or {length, width, height})",
+        "materials": "string or array - materials used (e.g., vase material, rose type)",
+        "weight": "string - product weight if available",
+        "rose_count": "string - number of roses if applicable (e.g., Up to 20 Roses)",
+        "vase_info": "string - vase description if applicable"
+    },
+    
+    # Features and highlights
+    "features": "array of strings - product features (handwritten card, same-day delivery, etc)",
+    "highlights": "array of strings - key selling points",
+    
+    # Reviews and FAQs
+    "reviews": {
+        "count": "number - review count from data-reviews",
+        "average_rating": "number - average rating if available",
+        "data": "array - review details if available"
+    },
+    "faqs_count": "number - FAQ count from data-faqs",
+    
+    # Shipping and delivery
     "shipping_info": "string - shipping information",
-    "return_policy": "string - return policy information",
-    "warranty": "string - warranty information",
-    "additional_info": "object - any other relevant product information",
-    "url": "string - product detail page URL"
+    "delivery_locations": "array of strings - countries/regions where delivery is available",
+    "delivery_options": "array of strings - delivery options (same-day, timed delivery, etc)",
+    
+    # Related products
+    "related_products": "array of strings - URLs of related/alternative products",
+    
+    # Additional metadata
+    "tags": "array of strings - product tags/keywords",
+    "keywords": "array of strings - SEO keywords from meta keywords",
+    "return_policy": "string - return policy information if available",
+    "warranty": "string - warranty information if available",
+    "additional_info": "object - any other relevant product information"
 }
 
 # ============================================================================
