@@ -557,6 +557,78 @@ class ProductScraper:
         
         return ",".join(compact_parts)
     
+    def _fix_nested_fields(self, data: Dict) -> Dict:
+        """
+        Fix flat fields with dots (e.g., "variants.colors") and convert to nested objects.
+        
+        Args:
+            data: Dictionary that may have flat fields with dots
+            
+        Returns:
+            Dictionary with proper nested structure
+        """
+        fixed = {}
+        variants_colors = []
+        variants_sizes = []
+        specifications = {}
+        reviews = {}
+        
+        for key, value in data.items():
+            if key.startswith('variants.colors'):
+                # Handle variants.colors
+                if value is not None:
+                    if isinstance(value, list):
+                        variants_colors = value
+                    elif isinstance(value, dict) and 'colors' in value:
+                        variants_colors = value['colors']
+            elif key.startswith('variants.sizes'):
+                # Handle variants.sizes
+                if value is not None:
+                    if isinstance(value, list):
+                        variants_sizes = value
+                    elif isinstance(value, dict) and 'sizes' in value:
+                        variants_sizes = value['sizes']
+            elif key.startswith('specifications.'):
+                # Handle specifications.*
+                spec_key = key.replace('specifications.', '')
+                if value is not None:
+                    specifications[spec_key] = value
+            elif key.startswith('reviews.'):
+                # Handle reviews.*
+                review_key = key.replace('reviews.', '')
+                if value is not None:
+                    reviews[review_key] = value
+            else:
+                # Regular field - keep as is
+                fixed[key] = value
+        
+        # Build nested structures if we found flat fields
+        if variants_colors or variants_sizes or 'variants' not in fixed:
+            if 'variants' not in fixed or not isinstance(fixed.get('variants'), dict):
+                fixed['variants'] = {}
+            if variants_colors:
+                fixed['variants']['colors'] = variants_colors
+            if variants_sizes:
+                fixed['variants']['sizes'] = variants_sizes
+        
+        if specifications and ('specifications' not in fixed or not isinstance(fixed.get('specifications'), dict)):
+            fixed['specifications'] = specifications
+        
+        if reviews and ('reviews' not in fixed or not isinstance(fixed.get('reviews'), dict)):
+            fixed['reviews'] = reviews
+        
+        # Also fix color object field names (color_name -> name, color_code -> code)
+        if 'variants' in fixed and isinstance(fixed['variants'], dict):
+            if 'colors' in fixed['variants']:
+                for color in fixed['variants']['colors']:
+                    if isinstance(color, dict):
+                        if 'color_name' in color:
+                            color['name'] = color.pop('color_name')
+                        if 'color_code' in color:
+                            color['code'] = color.pop('color_code')
+        
+        return fixed
+    
     def _extract_structured_data(self, soup: BeautifulSoup) -> Dict:
         """
         Extract structured data (JSON-LD, microdata, schema.org) from HTML.
@@ -854,7 +926,23 @@ class ProductScraper:
             except (ImportError, AttributeError):
                 timeout = int(os.getenv("PAGE_LOAD_TIMEOUT", "60000"))  # Default 60s
             
-            await page.goto(url, wait_until='networkidle', timeout=timeout)
+            # Try networkidle first (most complete), fallback to domcontentloaded if timeout
+            try:
+                await page.goto(url, wait_until='networkidle', timeout=timeout)
+            except Exception as networkidle_error:
+                # If networkidle times out, try domcontentloaded (faster, less complete but often sufficient)
+                if 'timeout' in str(networkidle_error).lower() or 'TimeoutError' in str(type(networkidle_error)):
+                    print(f"⚠ networkidle timeout, trying domcontentloaded (faster)...")
+                    try:
+                        await page.goto(url, wait_until='domcontentloaded', timeout=30000)  # 30s for fallback
+                        print("✓ Page loaded (domcontentloaded)")
+                    except Exception as dom_error:
+                        # If domcontentloaded also fails, try load event (fastest)
+                        print(f"⚠ domcontentloaded also timed out, trying load event...")
+                        await page.goto(url, wait_until='load', timeout=20000)  # 20s for final fallback
+                        print("✓ Page loaded (load event)")
+                else:
+                    raise  # Re-raise if it's not a timeout error
             
             # Wait for specific selector if provided
             if wait_for_selector:
@@ -1681,7 +1769,8 @@ JSON only."""
                         path_parts = urlparse(normalized_url).path.strip('/').split('/')
                         first_part = path_parts[0].lower() if path_parts else ''
                         non_product_indicators = ['', 'my', 'account', 'loyalty', 'wishlist', 'cart', 'checkout',
-                                                  'stores', 'store', 'contact', 'help', 'faq', 'about', 'blog']
+                                                  'stores', 'store', 'contact', 'help', 'faq', 'about', 'blog',
+                                                  'business-roses', 'business', 'service', 'services']
                         
                         if (normalized_url not in product_urls and 
                             base_domain in normalized_url and
@@ -1764,7 +1853,8 @@ JSON only."""
                             'my', 'account', 'loyalty', 'wishlist', 'cart', 'checkout',
                             'stores', 'store', 'contact', 'help', 'faq', 'about', 'blog',
                             'terms', 'privacy', 'cookie', 'search', 'login', 'register',
-                            'category', 'categories', 'collection', 'collections', 'shop'
+                            'category', 'categories', 'collection', 'collections', 'shop',
+                            'business-roses', 'business', 'service', 'services', 'info', 'information'
                         ]
                         
                         # Check if first path part is a non-product indicator
@@ -1934,7 +2024,7 @@ JSON only."""
                 # Method 3: Look for category/subcategory links (breadcrumbs, navigation menus)
                 # This helps discover different product categories - be VERY aggressive
                 category_indicators = ['category', 'collection', 'shop', 'browse', 'catalog', 'products', 'product', 'rose', 'roses']
-                skip_pages = ['/stores', '/store', '/contact', '/help', '/faq', '/terms', '/privacy', '/cookie', '/about', '/blog', '/my', '/account', '/loyalty', '/wishlist', '/cart', '/checkout', '/search']
+                skip_pages = ['/stores', '/store', '/contact', '/help', '/faq', '/terms', '/privacy', '/cookie', '/about', '/blog', '/my', '/account', '/loyalty', '/wishlist', '/cart', '/checkout', '/search', '/business-roses', '/business', '/service', '/services']
                 
                 # Look in navigation menus, main nav, breadcrumbs, headers, footers
                 nav_selectors = [
@@ -2506,15 +2596,55 @@ JSON only."""
                 'product' in soup_check.get_text().lower()[:500]  # Quick check in first 500 chars
             )
             
-            # Skip if it's clearly not a product page
-            skip_indicators = ['/stores', '/store', '/contact', '/help', '/faq', '/terms', '/privacy']
+            # Skip if it's clearly not a product page (business/service pages, info pages, etc.)
+            skip_indicators = [
+                '/stores', '/store', '/contact', '/help', '/faq', '/terms', '/privacy',
+                '/business-roses', '/business', '/service', '/services',
+                '/info/', '/information', '/about', '/blog'
+            ]
+            # Check URL path parts too (e.g., /business-roses/hotels should be skipped)
+            from urllib.parse import urlparse
+            parsed_url = urlparse(product_url)
+            path_parts = [p.lower() for p in parsed_url.path.strip('/').split('/') if p]
+            
+            # Skip if any path part indicates a non-product page
+            non_product_paths = ['business-roses', 'business', 'service', 'services', 'stores', 'store', 
+                                'contact', 'help', 'faq', 'about', 'blog', 'info', 'information']
+            if any(part in non_product_paths for part in path_parts):
+                print(f"  ⚠ Skipping non-product page (path indicator): {product_url}")
+                return {'url': normalized_url, 'error': 'Not a product page'}
+            
+            # Also check full URL for skip indicators
             if any(indicator in product_url.lower() for indicator in skip_indicators):
                 print(f"  ⚠ Skipping non-product page: {product_url}")
                 return {'url': normalized_url, 'error': 'Not a product page'}
             
+            # Final validation: require actual product data (price, SKU, product container)
+            # Business/service pages typically don't have these
+            has_price = bool(soup_check.find(attrs={'data-price'}) or soup_check.select_one('#or17prod-price, .price'))
+            has_sku = bool(soup_check.find(attrs={'data-code'}) or soup_check.find(attrs={'data-sku'}))
+            has_product_container = bool(soup_check.select_one('#or17prod, [data-product]'))
+            
+            # Additional check: Look for business/service indicators in content
+            # Only skip if it's clearly a business page AND doesn't have product data
+            if not (has_price or has_sku or has_product_container):
+                page_text_lower = soup_check.get_text().lower()[:1000]  # First 1000 chars
+                business_indicators = [
+                    'business service', 'corporate service', 'hotels and restaurants',
+                    'weekly service', 'consultation', 'bespoke service', 'gifting service'
+                ]
+                has_business_content = any(indicator in page_text_lower for indicator in business_indicators)
+                
+                if has_business_content:
+                    print(f"  ⚠ Skipping business/service page (no product data): {product_url}")
+                    return {'url': normalized_url, 'error': 'Business/service page, not a product'}
+                else:
+                    print(f"  ⚠ Skipping: No product data (price/SKU/container) found: {product_url}")
+                    return {'url': normalized_url, 'error': 'No product data found'}
+            
             if not is_product_page:
-                print(f"  ⚠ Warning: Page doesn't appear to be a product page: {product_url}")
-                # Continue anyway - might be a false negative
+                print(f"  ⚠ Warning: Page doesn't appear to be a product page, but has product data - continuing: {product_url}")
+                # Continue if it has product data even if is_product_page check failed
             
             # Check content cache
             cache_key = f"detail_{normalized_url}"
@@ -2650,6 +2780,7 @@ Fields:{compact_schema}
 {structured_data_str}Rules:
 - CRITICAL: Extract ONLY the MAIN product, NOT related/similar products
 - Use Structured data FIRST if available (most accurate)
+- IMPORTANT: Fields with dots (e.g., variants.colors) are NESTED objects. Create nested structure: {{"variants": {{"colors": [...]}}}}, NOT flat "variants.colors"
 - Product name: REQUIRED - Use data-name attribute (e.g., data-name="Infinite Rose Silver Palacio"), or h1/h2, or meta name="name"
 - SKU: REQUIRED - Use data-code from main container (e.g., data-code="IN-SILVER-PALACIO")
 - Product ID: Extract from data-product or data-i attribute
@@ -2662,23 +2793,33 @@ Fields:{compact_schema}
 - Stock count: Extract from data-stock attribute if available
 - Product type: Extract from data-category or description (Infinite, Classic, etc)
 - Category: Extract from data-category attribute
-- Variants.colors: REQUIRED array - Extract from labels with data-colour, data-name, data-code, data-image, data-stock. Each color: {{name, code, image_url, stock, availability}}
-- Variants.sizes: REQUIRED array - Extract from labels with data-size, data-name, data-code, data-price. Each size: {{name, code, price, currency, stock, availability}}
-- Description: REQUIRED - Full text from about/specs tabs, NO DUPLICATES
-- Short description: Brief summary from meta description or first paragraph
-- Specifications.dimensions: Extract from description text (e.g., "10\" x 10\" x 16\"") or structured data
-- Specifications.materials: Extract vase material, rose type from description
-- Specifications.rose_count: Extract from size names (e.g., "Up to 20 Roses")
-- Specifications.vase_info: Extract vase description if applicable
+- Variants: REQUIRED nested object. DO NOT use flat "variants.colors" - use nested structure. Extract from labels with data-colour/data-size attributes. Structure: {{"variants": {{"colors": [{{"name": "color name", "code": "color code", "image_url": "url", "stock": number, "availability": "available/unavailable"}}], "sizes": [{{"name": "size name", "code": "size code", "price": number, "currency": "GBP", "stock": number, "availability": "available/unavailable"}}]}}}}
+- Description: REQUIRED - Extract FULL text from:
+  * The "ABOUT" tab content (div[data-tab="about"], #or17prod-about, .content-tab[data-tab="about"])
+  * Product description paragraphs (p.paragraph, .intro-copy, .product-description)
+  * Combine all paragraphs from the ABOUT tab into one full description
+  * DO NOT create, generate, or infer descriptions - ONLY extract text that actually exists in the HTML
+  * NO DUPLICATES - if same text appears multiple times, use it ONCE only
+  * If no description exists on page, use null (do NOT make up descriptions)
+  * CRITICAL: If you cannot find description text in the provided HTML, use null - do NOT invent one
+- Short description: Extract ONLY from (in this order):
+  1. Meta description tag: <meta name="description" content="..."> OR <meta partial-meta="" name="description" value="...">
+  2. Meta itemprop="description": <meta itemprop="description" content="...">
+  3. If neither meta tag exists, use null (do NOT use first paragraph or create one)
+  * DO NOT create, generate, or infer short descriptions - ONLY extract from meta tags
+  * If no meta description exists, use null (do NOT make up short descriptions)
+  * CRITICAL: If you cannot find a meta description tag in the provided HTML, use null - do NOT invent one
+- Specifications: REQUIRED object. Structure: {{"specifications": {{"dimensions": "...", "materials": "...", "rose_count": "...", "vase_info": "..."}}}}
 - Features: REQUIRED array - Extract from feature sections (handwritten card, same-day delivery, timed delivery, etc)
-- Reviews.count: Extract from data-reviews attribute
-- Reviews.average_rating: Extract if available
+- Reviews: REQUIRED nested object. DO NOT use flat "reviews.count" - use nested structure. Structure: {{"reviews": {{"count": number, "average_rating": number or null, "data": array or null}}}}
 - FAQs count: Extract from data-faqs attribute
 - Delivery locations: Extract from delivery text (e.g., "UK, London, Qatar")
 - Delivery options: Extract delivery features (same-day, timed delivery)
 - Gallery images: REQUIRED array - All unique image URLs from srcset, data-image, img src
 - Remove duplicate sentences/paragraphs from description
 - null ONLY if field is truly missing after checking all sources
+- CRITICAL: DO NOT generate, create, or infer any content. Only extract what actually exists in the provided HTML/text.
+- If a field is not found in the content, use null - never invent or guess values
 
 Content ({content_type_hint}):
 {content}
@@ -2711,6 +2852,9 @@ JSON only."""
                     
                     if not isinstance(product_detail, dict):
                         raise ValueError(f"Expected dict but got {type(product_detail)}")
+                    
+                    # Fix flat fields with dots - convert to nested objects
+                    product_detail = self._fix_nested_fields(product_detail)
                     
                     product_detail['url'] = normalized_url  # Use normalized URL
                     break  # Success, exit retry loop
@@ -2797,8 +2941,18 @@ JSON only."""
             import traceback
             error_msg = str(e)
             error_traceback = traceback.format_exc()
-            print(f"  ⚠ Error scraping {product_url}: {error_msg}")
-            print(f"    Full traceback:\n{error_traceback}")
+            
+            # Provide clearer error messages for common issues
+            if 'TimeoutError' in str(type(e)) or 'timeout' in error_msg.lower():
+                if '60000ms' in error_msg or 'PAGE_LOAD_TIMEOUT' in error_msg:
+                    print(f"  ⚠ Page load timeout for {product_url} (page took >60s to load)")
+                    print(f"    This page may be slow or have network issues. Skipping...")
+                else:
+                    print(f"  ⚠ Timeout error scraping {product_url}: {error_msg}")
+            else:
+                print(f"  ⚠ Error scraping {product_url}: {error_msg}")
+                print(f"    Full traceback:\n{error_traceback}")
+            
             error_result = {'url': normalized_url, 'error': error_msg}
             # Don't cache errors, but mark as visited
             return error_result
