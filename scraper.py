@@ -580,14 +580,18 @@ class ProductScraper:
                     if isinstance(value, list):
                         variants_colors = value
                     elif isinstance(value, dict) and 'colors' in value:
-                        variants_colors = value['colors']
+                        colors_val = value['colors']
+                        if colors_val is not None and isinstance(colors_val, list):
+                            variants_colors = colors_val
             elif key.startswith('variants.sizes'):
                 # Handle variants.sizes
                 if value is not None:
                     if isinstance(value, list):
                         variants_sizes = value
                     elif isinstance(value, dict) and 'sizes' in value:
-                        variants_sizes = value['sizes']
+                        sizes_val = value['sizes']
+                        if sizes_val is not None and isinstance(sizes_val, list):
+                            variants_sizes = sizes_val
             elif key.startswith('specifications.'):
                 # Handle specifications.*
                 spec_key = key.replace('specifications.', '')
@@ -600,7 +604,8 @@ class ProductScraper:
                     reviews[review_key] = value
             else:
                 # Regular field - keep as is
-                fixed[key] = value
+                if key not in ['variants', 'specifications', 'reviews'] or value is not None:
+                    fixed[key] = value
         
         # Build nested structures if we found flat fields
         if variants_colors or variants_sizes or 'variants' not in fixed:
@@ -608,8 +613,14 @@ class ProductScraper:
                 fixed['variants'] = {}
             if variants_colors:
                 fixed['variants']['colors'] = variants_colors
+            elif 'colors' not in fixed['variants']:
+                # Ensure colors exists as empty list if not set
+                fixed['variants']['colors'] = []
             if variants_sizes:
                 fixed['variants']['sizes'] = variants_sizes
+            elif 'sizes' not in fixed['variants']:
+                # Ensure sizes exists as empty list if not set
+                fixed['variants']['sizes'] = []
         
         if specifications and ('specifications' not in fixed or not isinstance(fixed.get('specifications'), dict)):
             fixed['specifications'] = specifications
@@ -619,13 +630,26 @@ class ProductScraper:
         
         # Also fix color object field names (color_name -> name, color_code -> code)
         if 'variants' in fixed and isinstance(fixed['variants'], dict):
-            if 'colors' in fixed['variants']:
-                for color in fixed['variants']['colors']:
-                    if isinstance(color, dict):
-                        if 'color_name' in color:
-                            color['name'] = color.pop('color_name')
-                        if 'color_code' in color:
-                            color['code'] = color.pop('color_code')
+            if 'colors' in fixed['variants'] and fixed['variants']['colors'] is not None:
+                colors = fixed['variants']['colors']
+                if isinstance(colors, list):
+                    for color in colors:
+                        if isinstance(color, dict):
+                            if 'color_name' in color:
+                                color['name'] = color.pop('color_name')
+                            if 'color_code' in color:
+                                color['code'] = color.pop('color_code')
+            # Also fix sizes if they exist
+            if 'sizes' in fixed['variants'] and fixed['variants']['sizes'] is not None:
+                sizes = fixed['variants']['sizes']
+                if isinstance(sizes, list):
+                    for size in sizes:
+                        if isinstance(size, dict):
+                            # Standardize size field names if needed
+                            if 'size_name' in size:
+                                size['name'] = size.pop('size_name')
+                            if 'size_code' in size:
+                                size['code'] = size.pop('size_code')
         
         return fixed
     
@@ -997,11 +1021,17 @@ class ProductScraper:
             '#content-body',  # OnlyRoses main product container (largest - includes everything)
             '#main-body-copy',  # Main content wrapper
             '#or17prod',  # OnlyRoses product wrapper (smaller - inside content-body)
+            '[itemtype*="Product"]',  # Schema.org Product (very reliable)
+            '[data-product]',  # Elements with product data attributes
             '[id*="product-detail"]',  # Product detail containers
             '[id*="product"]',  # Any product container
             '[class*="product-detail"]',  # Product detail classes
+            '.product-single',  # WooCommerce single product
+            '.woocommerce-product',  # WooCommerce product
+            '.product-summary',  # WooCommerce product summary
             '[class*="product"]',  # Any product class
-            '[data-product]',  # Elements with product data attributes
+            'main.product',  # Semantic HTML main with product class
+            'article.product',  # Semantic HTML article with product class
         ]
         
         best_container = None
@@ -1027,7 +1057,12 @@ class ProductScraper:
         
         # Priority 2: Main content areas
         if not product_container:
-            for selector in ['main', '[role="main"]', '#main-content', '.main-content', '#main-body-copy', '.main-body-copy']:
+            main_content_selectors = [
+                'main', '[role="main"]', '#main-content', '.main-content', 
+                '#main-body-copy', '.main-body-copy', '.site-main', '#main',
+                'article', '[role="article"]', '.content', '#content'
+            ]
+            for selector in main_content_selectors:
                 try:
                     found = soup.select_one(selector)
                     if found:
@@ -2620,14 +2655,40 @@ JSON only."""
                 return {'url': normalized_url, 'error': 'Not a product page'}
             
             # Final validation: require actual product data (price, SKU, product container)
-            # Business/service pages typically don't have these
-            has_price = bool(soup_check.find(attrs={'data-price'}) or soup_check.select_one('#or17prod-price, .price'))
-            has_sku = bool(soup_check.find(attrs={'data-code'}) or soup_check.find(attrs={'data-sku'}))
-            has_product_container = bool(soup_check.select_one('#or17prod, [data-product]'))
+            # Use flexible selectors that work across different site structures
+            # Check for price in multiple formats
+            has_price = bool(
+                soup_check.find(attrs={'data-price'}) or
+                soup_check.find(attrs={'itemprop': re.compile(r'price', re.I)}) or
+                soup_check.select_one('#or17prod-price, .price, [class*="price"], [id*="price"], [data-price], .product-price, .woocommerce-Price-amount, .amount') or
+                re.search(r'[\$£€¥]\s*\d+', soup_check.get_text()[:2000])  # Currency symbol + number
+            )
+            
+            # Check for SKU/product code in multiple formats
+            has_sku = bool(
+                soup_check.find(attrs={'data-code'}) or
+                soup_check.find(attrs={'data-sku'}) or
+                soup_check.find(attrs={'itemprop': re.compile(r'sku', re.I)}) or
+                soup_check.select_one('[data-sku], [data-code], [class*="sku"], [id*="sku"]')
+            )
+            
+            # Check for product container in multiple formats
+            has_product_container = bool(
+                soup_check.select_one('#or17prod, [data-product], [class*="product"], [id*="product"], .product-detail, .product-single, .woocommerce-product') or
+                soup_check.find(attrs={'itemtype': re.compile(r'schema\.org/Product', re.I)})
+            )
+            
+            # Check for common product page indicators
+            has_product_indicators = bool(
+                soup_check.select_one('form[action*="cart"], form[action*="add-to-cart"], button[class*="cart"], button[class*="buy"], .add-to-cart, .buy-now') or
+                soup_check.find('input', {'type': 'submit', 'value': re.compile(r'add.*cart|buy|purchase', re.I)}) or
+                'add to cart' in soup_check.get_text().lower()[:1000] or
+                'buy now' in soup_check.get_text().lower()[:1000]
+            )
             
             # Additional check: Look for business/service indicators in content
             # Only skip if it's clearly a business page AND doesn't have product data
-            if not (has_price or has_sku or has_product_container):
+            if not (has_price or has_sku or has_product_container or has_product_indicators):
                 page_text_lower = soup_check.get_text().lower()[:1000]  # First 1000 chars
                 business_indicators = [
                     'business service', 'corporate service', 'hotels and restaurants',
@@ -2639,8 +2700,13 @@ JSON only."""
                     print(f"  ⚠ Skipping business/service page (no product data): {product_url}")
                     return {'url': normalized_url, 'error': 'Business/service page, not a product'}
                 else:
-                    print(f"  ⚠ Skipping: No product data (price/SKU/container) found: {product_url}")
-                    return {'url': normalized_url, 'error': 'No product data found'}
+                    # More lenient: if URL looks like a product URL (/product/), allow it even without strict validation
+                    if '/product/' in product_url.lower() or '/products/' in product_url.lower() or '/p/' in product_url.lower():
+                        print(f"  ⚠ URL looks like product page but no strict validation passed - continuing anyway: {product_url}")
+                        # Continue - might be a valid product page with different structure
+                    else:
+                        print(f"  ⚠ Skipping: No product data (price/SKU/container) found: {product_url}")
+                        return {'url': normalized_url, 'error': 'No product data found'}
             
             if not is_product_page:
                 print(f"  ⚠ Warning: Page doesn't appear to be a product page, but has product data - continuing: {product_url}")
@@ -2828,6 +2894,10 @@ JSON only."""
             
             # Retry with model fallback if quota exceeded
             max_retries = 3
+            product_detail = None
+            last_error: Optional[Exception] = None
+            did_html_timeout_fallback = False
+            text_timeout_shrinks = 0
             for attempt in range(max_retries):
                 try:
                     response = self.model.generate_content(prompt)
@@ -2854,22 +2924,48 @@ JSON only."""
                         raise ValueError(f"Expected dict but got {type(product_detail)}")
                     
                     # Fix flat fields with dots - convert to nested objects
-                    product_detail = self._fix_nested_fields(product_detail)
+                    # Wrap in try-except to handle any None iteration errors
+                    try:
+                        product_detail = self._fix_nested_fields(product_detail)
+                    except (TypeError, AttributeError) as fix_error:
+                        if "'NoneType' object is not iterable" in str(fix_error) or "not iterable" in str(fix_error):
+                            print(f"  ⚠ Warning: Error fixing nested fields (None value): {fix_error}")
+                            print(f"  ⚠ Attempting to fix by ensuring all variant arrays are lists...")
+                            # Ensure variants structure is valid
+                            if 'variants' in product_detail:
+                                if not isinstance(product_detail['variants'], dict):
+                                    product_detail['variants'] = {}
+                                if 'colors' in product_detail['variants'] and product_detail['variants']['colors'] is None:
+                                    product_detail['variants']['colors'] = []
+                                if 'sizes' in product_detail['variants'] and product_detail['variants']['sizes'] is None:
+                                    product_detail['variants']['sizes'] = []
+                            # Retry fixing
+                            try:
+                                product_detail = self._fix_nested_fields(product_detail)
+                            except Exception as retry_error:
+                                print(f"  ⚠ Retry also failed, continuing with unfixed data: {retry_error}")
+                        else:
+                            raise  # Re-raise if it's a different error
                     
                     product_detail['url'] = normalized_url  # Use normalized URL
                     break  # Success, exit retry loop
                     
                 except Exception as e:
                     error_msg = str(e)
+                    last_error = e
                     
                     # Check if it's a timeout error and content is very large - try text extraction fallback
                     is_timeout = ("504" in error_msg or "timeout" in error_msg.lower() or 
                                  "timed out" in error_msg.lower() or "DeadlineExceeded" in str(type(e)))
                     
-                    if is_timeout and original_use_html and len(original_content) > 35000:
+                    # Only do HTML -> text fallback ONCE to avoid looping.
+                    if is_timeout and original_use_html and (not did_html_timeout_fallback) and len(original_content) > 35000:
                         # HTML is too large and causing timeouts - fallback to text extraction
                         print(f"⚠ Timeout with large HTML ({len(original_content):,} chars), falling back to text extraction...")
                         try:
+                            did_html_timeout_fallback = True
+                            # Prevent re-triggering this block when we're already using text prompt
+                            original_use_html = False
                             # Get filtered HTML from cache and extract text
                             self._filtered_html_cache = getattr(self, '_filtered_html_cache', {})
                             if cache_key in self._filtered_html_cache:
@@ -2910,6 +3006,36 @@ JSON only."""
                         except Exception as fallback_error:
                             print(f"⚠ Fallback to text extraction also failed: {fallback_error}")
                             # Continue with normal retry logic
+
+                    # If we're already in text mode and still timing out, shrink text payload and retry.
+                    # This is common on long product pages: the model times out even on 15-25k chars of text.
+                    if is_timeout and (not original_use_html) and text_timeout_shrinks < 2 and isinstance(content, str) and len(content) > 8000:
+                        text_timeout_shrinks += 1
+                        new_limit = 10000 if text_timeout_shrinks == 1 else 6000
+                        try:
+                            if len(content) > new_limit:
+                                content = self._prioritize_content(content, new_limit, is_listing=False)
+                            prompt = f"""Extract product. JSON only.
+
+Fields:{compact_schema}
+{structured_data_str}Rules:
+- CRITICAL: Extract ONLY the MAIN product, NOT related/similar products
+- Use Structured data FIRST if available (most accurate)
+- Extract ALL fields from content
+- Variants.colors: REQUIRED array - Extract from D: data-colour, data-name, data-code, data-image, data-stock attributes
+- Variants.sizes: REQUIRED array - Extract from D: data-size, data-name, data-code, data-price attributes
+- Images: REQUIRED - Extract from IMG: prefixes or data-image attributes
+- Price: REQUIRED - Extract from P: prefix, data-price, or visible text
+- null ONLY if field is truly missing
+
+Content (text, truncated to {new_limit} chars due to timeouts):
+{content}
+
+JSON only."""
+                            print(f"⚠ Timeout again in text mode, retrying with shorter text ({len(content):,} chars, limit {new_limit})...")
+                            continue
+                        except Exception as shrink_error:
+                            print(f"⚠ Could not shrink text for retry: {shrink_error}")
                     
                     # Check if it's a quota/rate limit error - switch model
                     if self._is_quota_error(e):
@@ -2931,6 +3057,10 @@ JSON only."""
                     else:
                         # Last attempt failed
                         raise
+
+            # If we exhausted retries without success, fail cleanly (avoid UnboundLocalError later)
+            if not isinstance(product_detail, dict):
+                raise ValueError(f"Failed to extract product detail after {max_retries} attempts. Last error: {last_error}")
             
             # Cache the result
             self.scraped_products[normalized_url] = product_detail

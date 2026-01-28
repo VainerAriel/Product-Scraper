@@ -35,7 +35,9 @@ BROWSER_USER_AGENT = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.
 # ============================================================================
 
 # Starting URL (category/listing page to start scraping from)
-START_URL = "https://www.only-roses.co.uk"
+# START_URL = "https://www.raymondsflowershop.com"
+START_URL = "https://www.only-roses.co.uk/"
+# START_URL = "https://flowerstore.ph/"
 
 # Optional CSS selector to wait for before extracting content
 # Useful if pages load content dynamically
@@ -48,7 +50,7 @@ WAIT_FOR_SELECTOR = None
 
 # Maximum number of listing pages to crawl
 # Set to a lower number for testing, higher for full crawl
-MAX_LISTING_PAGES = 100  # Recommended: 100 for full crawl, 2-5 for testing
+MAX_LISTING_PAGES = 1  # Recommended: 100 for full crawl, 2-5 for testing
 
 # Maximum number of product detail pages to scrape concurrently
 # Higher = faster but more resource-intensive and may trigger rate limits

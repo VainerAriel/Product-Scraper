@@ -25,6 +25,8 @@ ENV/
 # Output files
 products.json
 *.json.bak
+*.json
+*.txt
 
 # Debug files
 filtered_html_debug.html
