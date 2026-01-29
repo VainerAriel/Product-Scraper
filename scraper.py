@@ -57,6 +57,8 @@ class ProductScraper:
         self.scraped_products: Dict[str, Dict] = {}  # Cache scraped products by normalized URL
         self._url_normalization_cache: Dict[str, str] = {}  # Cache normalized URLs
         self._filtered_content_cache: Dict[str, tuple] = {}  # Cache filtered HTML/text by URL
+        self._retry_field_tracker: Dict[str, Set[str]] = {}  # Track failed fields per URL to prevent infinite loops
+        self.site_hints: Optional[Dict] = None  # Site structure hints from analysis
     
     def _is_quota_error(self, error: Exception) -> bool:
         """
@@ -653,10 +655,1168 @@ class ProductScraper:
         
         return fixed
     
+    def _validate_against_schema(self, data: dict, schema: dict) -> tuple[bool, list[str]]:
+        """
+        Validate that extracted data matches the expected schema structure.
+        Checks required fields, types, and nested structure correctness.
+        
+        Args:
+            data: Extracted product data dictionary
+            schema: Expected schema dictionary
+            
+        Returns:
+            Tuple of (is_valid, list_of_schema_errors)
+        """
+        errors = []
+        
+        # Add debug output
+        import config as config_module
+        if hasattr(config_module, 'DEBUG_VERBOSE_LOGGING') and config_module.DEBUG_VERBOSE_LOGGING:
+            print(f"  🔍 Validating schema for data keys: {list(data.keys())[:10]}...")
+        
+        def validate_field(value, field_schema, field_path: str = "", is_required: bool = False):
+            """Recursively validate a field against its schema"""
+            if field_path:
+                current_path = f"{field_path}."
+            else:
+                current_path = ""
+            
+            # Handle nested objects
+            if isinstance(field_schema, dict) and not isinstance(value, dict):
+                errors.append(f"{current_path}: Expected object but got {type(value).__name__}")
+                return
+            
+            # Handle nested schemas (like variants: {colors: [...]})
+            if isinstance(field_schema, dict):
+                for key, sub_schema in field_schema.items():
+                    nested_path = f"{current_path}{key}"
+                    # Check if this nested field is required
+                    nested_required = is_required or "required" in str(sub_schema).lower()
+                    
+                    if isinstance(sub_schema, dict):
+                        # Nested object
+                        if key in value:
+                            validate_field(value[key], sub_schema, nested_path, nested_required)
+                        elif nested_required:
+                            errors.append(f"{nested_path}: Required nested object missing")
+                    elif isinstance(sub_schema, str):
+                        # Leaf field - validate type
+                        if key in value:
+                            field_value = value[key]
+                            # Handle "string or array" cases
+                            if " or " in sub_schema.lower():
+                                type_parts = [p.strip() for p in sub_schema.lower().split(" or ")]
+                                type_valid = False
+                                for type_part in type_parts:
+                                    if "array" in type_part and isinstance(field_value, (list, type(None))):
+                                        type_valid = True
+                                        break
+                                    elif "string" in type_part and isinstance(field_value, (str, type(None))):
+                                        type_valid = True
+                                        break
+                                    elif "object" in type_part and isinstance(field_value, (dict, type(None))):
+                                        type_valid = True
+                                        break
+                                if not type_valid and field_value is not None:
+                                    errors.append(f"{nested_path}: Expected {sub_schema} but got {type(field_value).__name__}")
+                            elif "array" in sub_schema.lower():
+                                if not isinstance(field_value, (list, type(None))):
+                                    errors.append(f"{nested_path}: Expected array but got {type(field_value).__name__}")
+                                elif field_value and isinstance(field_value, list) and len(field_value) > 0:
+                                    # Only validate array items if schema explicitly specifies item type AND field is required
+                                    # For optional arrays, be lenient - accept any array structure
+                                    if "objects" in sub_schema.lower() and nested_required:
+                                        # Validate array items are objects (only for required fields)
+                                        for i, item in enumerate(field_value):
+                                            if not isinstance(item, dict):
+                                                errors.append(f"{nested_path}[{i}]: Expected object but got {type(item).__name__}")
+                                    # For optional arrays, don't validate item types - accept any structure
+                            elif "string" in sub_schema.lower():
+                                if not isinstance(field_value, (str, type(None))):
+                                    errors.append(f"{nested_path}: Expected string but got {type(field_value).__name__}")
+                            elif "object" in sub_schema.lower():
+                                if not isinstance(field_value, (dict, type(None))):
+                                    errors.append(f"{nested_path}: Expected object but got {type(field_value).__name__}")
+                        elif nested_required:
+                            errors.append(f"{nested_path}: Required field missing")
+            
+            # Check for flat structure when nested is expected
+            if isinstance(field_schema, dict):
+                for key in field_schema.keys():
+                    # Check if flat version exists (e.g., "variants.colors" when schema expects nested)
+                    flat_key = f"{current_path}{key}"
+                    if flat_key in data:
+                        errors.append(f"{flat_key}: Found flat field '{flat_key}' but schema expects nested structure")
+        
+        # Validate top-level fields
+        for field_name, field_schema in schema.items():
+            is_required = "required" in str(field_schema).lower() if isinstance(field_schema, str) else False
+            
+            if isinstance(field_schema, dict):
+                # Nested object
+                if field_name in data:
+                    validate_field(data[field_name], field_schema, field_name, is_required)
+                elif is_required:
+                    errors.append(f"{field_name}: Required nested object missing")
+                # Note: We don't mark nested objects as required here, only leaf fields
+            elif isinstance(field_schema, str):
+                # Check if it's marked as required in schema description
+                if "required" in field_schema.lower() and field_name not in data:
+                    errors.append(f"{field_name}: Required field missing")
+                elif field_name in data:
+                    # Type validation based on schema description
+                    value = data[field_name]
+                    # Handle "string or array" cases (e.g., specifications.materials)
+                    if " or " in field_schema.lower():
+                        # Multiple types allowed - check if value matches any
+                        type_parts = [p.strip() for p in field_schema.lower().split(" or ")]
+                        type_valid = False
+                        for type_part in type_parts:
+                            if "array" in type_part and isinstance(value, (list, type(None))):
+                                type_valid = True
+                                break
+                            elif "string" in type_part and isinstance(value, (str, type(None))):
+                                type_valid = True
+                                break
+                            elif "object" in type_part and isinstance(value, (dict, type(None))):
+                                type_valid = True
+                                break
+                        if not type_valid and value is not None:
+                            errors.append(f"{field_name}: Expected {field_schema} but got {type(value).__name__}")
+                    # Single type validation
+                    elif "array" in field_schema.lower():
+                        if not isinstance(value, (list, type(None))):
+                            errors.append(f"{field_name}: Expected array but got {type(value).__name__}")
+                    elif "string" in field_schema.lower():
+                        if not isinstance(value, (str, type(None), int, float)):  # Allow numbers for prices
+                            errors.append(f"{field_name}: Expected string but got {type(value).__name__}")
+                    elif "number" in field_schema.lower():
+                        if not isinstance(value, (int, float, type(None))):
+                            errors.append(f"{field_name}: Expected number but got {type(value).__name__}")
+                    elif "object" in field_schema.lower():
+                        if not isinstance(value, (dict, type(None))):
+                            errors.append(f"{field_name}: Expected object but got {type(value).__name__}")
+        
+        # Check for flat fields that should be nested
+        for key in data.keys():
+            if '.' in key and key.split('.')[0] in schema:
+                parent = key.split('.')[0]
+                if isinstance(schema[parent], dict):
+                    errors.append(f"{key}: Found flat field '{key}' but schema expects nested structure under '{parent}'")
+        
+        # Before returning, log what was checked
+        import config as config_module
+        if errors and hasattr(config_module, 'DEBUG_VERBOSE_LOGGING') and config_module.DEBUG_VERBOSE_LOGGING:
+            print(f"  ⚠️  Schema errors detected: {errors}")
+            for error in errors:
+                field = error.split(':')[0] if ':' in error else error
+                # Try to find the actual value
+                if '.' in field:
+                    parts = field.split('.')
+                    actual_value = data
+                    for part in parts:
+                        if isinstance(actual_value, dict) and part in actual_value:
+                            actual_value = actual_value[part]
+                        else:
+                            actual_value = None
+                            break
+                    if actual_value is not None:
+                        print(f"    - {field}: actual type = {type(actual_value).__name__}, value preview = {str(actual_value)[:100]}")
+                elif field in data:
+                    print(f"    - {field}: actual type = {type(data[field]).__name__}, value preview = {str(data[field])[:100]}")
+        
+        return len(errors) == 0, errors
+    
+    def _coerce_schema_types(self, data: dict, schema: dict) -> dict:
+        """
+        Auto-fix common type mismatches (e.g., string to array conversion).
+        This helps handle cases where AI returns slightly wrong types that can be easily fixed.
+        
+        Args:
+            data: Extracted product data dictionary (will be modified in-place)
+            schema: Expected schema dictionary
+            
+        Returns:
+            Modified data dictionary
+        """
+        import config as config_module
+        debug_mode = hasattr(config_module, 'DEBUG_VERBOSE_LOGGING') and config_module.DEBUG_VERBOSE_LOGGING
+        
+        def coerce_field(value, field_schema, field_path: str = ""):
+            """Recursively coerce field types"""
+            if value is None:
+                return value
+            
+            # Handle nested objects
+            if isinstance(field_schema, dict):
+                if not isinstance(value, dict):
+                    # Try to convert to dict if it's a string representation
+                    if isinstance(value, str) and value.strip():
+                        try:
+                            # Try parsing as JSON
+                            import json
+                            parsed = json.loads(value)
+                            if isinstance(parsed, dict):
+                                value = parsed
+                                if debug_mode:
+                                    print(f"  ✓ Auto-fixed: {field_path} converted JSON string to object")
+                            else:
+                                return value  # Can't coerce
+                        except (json.JSONDecodeError, ValueError):
+                            return value  # Can't coerce
+                    else:
+                        return value  # Can't coerce non-dict to dict
+                
+                # Recursively coerce nested fields
+                for key, sub_schema in field_schema.items():
+                    nested_path = f"{field_path}.{key}" if field_path else key
+                    if key in value:
+                        value[key] = coerce_field(value[key], sub_schema, nested_path)
+                    elif isinstance(sub_schema, str) and "required" not in sub_schema.lower():
+                        # Optional field missing - ensure it's None or appropriate default
+                        # Don't add it, just ensure structure is correct
+                        pass
+                return value
+            
+            # Handle schema description strings
+            if isinstance(field_schema, str):
+                schema_lower = field_schema.lower()
+                
+                # Auto-fix: String to Array (wrap in array)
+                if "array" in schema_lower and isinstance(value, str) and value.strip():
+                    # Don't wrap empty strings
+                    if value.strip():
+                        if debug_mode:
+                            print(f"  ✓ Auto-fixed: {field_path} converted string '{value[:50]}...' to array")
+                        return [value]
+                
+                # Auto-fix: Single item to Array (for fields expecting arrays)
+                if "array" in schema_lower and not isinstance(value, (list, type(None))):
+                    # If it's a dict, wrap it in array (e.g., single variant object -> array)
+                    if isinstance(value, dict):
+                        if debug_mode:
+                            print(f"  ✓ Auto-fixed: {field_path} wrapped single object in array")
+                        return [value]
+                    # If it's a number, wrap it
+                    elif isinstance(value, (int, float)):
+                        if debug_mode:
+                            print(f"  ✓ Auto-fixed: {field_path} wrapped number in array")
+                        return [value]
+                
+                # Auto-fix: String to Number
+                if "number" in schema_lower and isinstance(value, str):
+                    # Try to parse as number (remove currency symbols, commas)
+                    cleaned = value.replace('$', '').replace('£', '').replace('€', '').replace('¥', '').replace(',', '').strip()
+                    # Remove common suffixes like "USD", "GBP", etc.
+                    cleaned = re.sub(r'\s*(USD|GBP|EUR|EUR|JPY|CAD|AUD)\s*$', '', cleaned, flags=re.IGNORECASE)
+                    try:
+                        coerced = float(cleaned)
+                        if debug_mode:
+                            print(f"  ✓ Auto-fixed: {field_path} converted string '{value}' to number {coerced}")
+                        return coerced
+                    except (ValueError, AttributeError):
+                        pass  # Leave as-is if can't parse
+                
+                # Auto-fix: Number to String (for fields expecting strings but got numbers)
+                # Usually we don't want this, but for some fields like "price_display" it might be acceptable
+                # Skip for now to avoid false positives
+            
+            return value
+        
+        # Coerce top-level fields
+        for field_name, field_schema in schema.items():
+            if field_name in data:
+                data[field_name] = coerce_field(data[field_name], field_schema, field_name)
+        
+        return data
+    
+    def _get_nested_field(self, data: dict, field_path: str):
+        """
+        Get value of nested field like 'variants.colors' from data dict.
+        
+        Args:
+            data: Data dictionary
+            field_path: Field path, can be nested (e.g., 'variants.colors')
+            
+        Returns:
+            Field value or None if not found
+        """
+        if '.' not in field_path:
+            return data.get(field_path)
+        
+        parts = field_path.split('.')
+        value = data
+        for part in parts:
+            if isinstance(value, dict):
+                value = value.get(part)
+            else:
+                return None
+            if value is None:
+                return None
+        return value
+    
+    def _is_field_populated(self, value) -> bool:
+        """
+        Check if a field has actual data.
+        
+        Args:
+            value: Field value to check
+            
+        Returns:
+            True if field has data, False otherwise
+        """
+        if value is None:
+            return False
+        if isinstance(value, str) and value.strip() == '':
+            return False
+        # Empty arrays are valid for optional fields (e.g., variants.colors = [] means no variants)
+        # Empty dicts are valid (e.g., additional_info = {} is valid)
+        if isinstance(value, dict) and len(value) == 0:
+            return False  # Empty dict means no data
+        return True
+    
+    def _calculate_completeness_score(self, data: dict, schema: dict) -> tuple[float, list[str], list[str]]:
+        """
+        Calculate completeness score for extracted product data.
+        Recursively analyzes schema to identify required vs optional fields.
+        
+        Args:
+            data: Extracted product data dictionary
+            schema: Expected schema dictionary
+            
+        Returns:
+            Tuple of (score 0-1.0, missing_required_fields, missing_optional_fields)
+        """
+        total_required = 0
+        total_optional = 0
+        populated_required = 0
+        populated_optional = 0
+        missing_required = []
+        missing_optional = []
+        
+        def analyze_field(value, field_schema, field_path: str = "", is_required: bool = False):
+            """Recursively analyze a field"""
+            nonlocal total_required, total_optional, populated_required, populated_optional
+            
+            if field_path:
+                current_path = f"{field_path}."
+            else:
+                current_path = ""
+            
+            # Handle nested objects
+            if isinstance(field_schema, dict):
+                # Check if the parent object exists
+                if not isinstance(value, dict):
+                    # Parent object missing - count all nested fields as missing
+                    for key, sub_schema in field_schema.items():
+                        nested_path = f"{current_path}{key}"
+                        nested_required = is_required or "required" in str(sub_schema).lower()
+                        if nested_required:
+                            total_required += 1
+                            missing_required.append(nested_path)
+                        else:
+                            total_optional += 1
+                            missing_optional.append(nested_path)
+                    return
+                
+                # Parent object exists - check nested fields
+                for key, sub_schema in field_schema.items():
+                    nested_path = f"{current_path}{key}"
+                    nested_required = is_required or "required" in str(sub_schema).lower()
+                    
+                    if isinstance(sub_schema, dict):
+                        # Nested object
+                        if key in value:
+                            # Nested object exists - recurse
+                            analyze_field(value[key], sub_schema, nested_path, nested_required)
+                        else:
+                            # Nested object missing
+                            if nested_required:
+                                total_required += 1
+                                missing_required.append(nested_path)
+                            else:
+                                total_optional += 1
+                                missing_optional.append(nested_path)
+                    elif isinstance(sub_schema, str):
+                        # Leaf field
+                        field_value = value.get(key) if isinstance(value, dict) else None
+                        
+                        if nested_required:
+                            total_required += 1
+                        else:
+                            total_optional += 1
+                        
+                        # Check if field is populated
+                        # For arrays, empty array [] is valid (means no items, not missing)
+                        # For optional fields, empty array should count as populated
+                        if self._is_field_populated(field_value):
+                            if nested_required:
+                                populated_required += 1
+                            else:
+                                populated_optional += 1
+                        elif isinstance(field_value, list) and len(field_value) == 0:
+                            # Empty array for optional field - count as populated (valid "no items" state)
+                            if not nested_required:
+                                populated_optional += 1
+                            else:
+                                # Required field with empty array - count as missing
+                                missing_required.append(nested_path)
+                        else:
+                            # Field is missing or null
+                            if nested_required:
+                                missing_required.append(nested_path)
+                            else:
+                                missing_optional.append(nested_path)
+            
+            # Handle direct schema fields (top-level)
+            elif isinstance(field_schema, str):
+                is_field_required = is_required or "required" in field_schema.lower()
+                
+                if is_field_required:
+                    total_required += 1
+                else:
+                    total_optional += 1
+                
+                if self._is_field_populated(value):
+                    if is_field_required:
+                        populated_required += 1
+                    else:
+                        populated_optional += 1
+                elif isinstance(value, list) and len(value) == 0:
+                    # Empty array for optional field - count as populated
+                    if not is_field_required:
+                        populated_optional += 1
+                    else:
+                        missing_required.append(field_path)
+                else:
+                    if is_field_required:
+                        missing_required.append(field_path)
+                    else:
+                        missing_optional.append(field_path)
+        
+        # Analyze top-level fields
+        for field_name, field_schema in schema.items():
+            field_value = data.get(field_name)
+            is_required = "required" in str(field_schema).lower() if isinstance(field_schema, str) else False
+            
+            if isinstance(field_schema, dict):
+                # Nested object
+                analyze_field(field_value, field_schema, field_name, is_required)
+            else:
+                # Leaf field
+                analyze_field(field_value, field_schema, field_name, is_required)
+        
+        # Calculate weighted score (required fields weighted more heavily)
+        required_fields_score = populated_required / total_required if total_required > 0 else 1.0
+        optional_fields_score = populated_optional / total_optional if total_optional > 0 else 1.0
+        
+        # Weight required fields 70%, optional fields 30%
+        completeness_score = (required_fields_score * 0.7) + (optional_fields_score * 0.3)
+        
+        # Debug logging
+        import config as config_module
+        if hasattr(config_module, 'DEBUG_VERBOSE_LOGGING') and config_module.DEBUG_VERBOSE_LOGGING:
+            print(f"  🔍 Completeness calculation:")
+            print(f"    - Total required fields: {total_required}, populated: {populated_required}")
+            print(f"    - Total optional fields: {total_optional}, populated: {populated_optional}")
+            print(f"    - Required score: {required_fields_score:.1%}, Optional score: {optional_fields_score:.1%}")
+            print(f"    - Final weighted score: {completeness_score:.1%}")
+            if missing_required:
+                print(f"    - Missing required: {missing_required[:5]}")
+            if missing_optional:
+                print(f"    - Missing optional: {missing_optional[:5]}")
+        
+        return completeness_score, missing_required, missing_optional
+    
+    def _get_field_extraction_hints(self, field_name: str, field_schema: dict) -> str:
+        """
+        Return field-specific extraction hints based on field name patterns.
+        
+        Args:
+            field_name: Name of the field to extract
+            field_schema: Schema description for this field
+            
+        Returns:
+            String with extraction hints for this field type
+        """
+        field_lower = field_name.lower()
+        schema_str = str(field_schema).lower() if isinstance(field_schema, str) else ""
+        
+        hints = []
+        
+        # Price fields
+        if "price" in field_lower:
+            hints.append("Check data-price, data-size-price attributes")
+            hints.append("Check meta tags: product:price:amount, og:price:amount")
+            hints.append("Check <span class='price'>, .product-price, .woocommerce-Price-amount")
+            hints.append("Check JavaScript window.product, window.productData variables")
+            hints.append("Look for numeric patterns with currency symbols ($, £, €, ¥)")
+            hints.append("Check schema.org offers.price, priceSpecification")
+        
+        # Image fields
+        elif "image" in field_lower or "gallery" in field_lower:
+            hints.append("Check <img> tags with src, data-src, data-image attributes")
+            hints.append("Check srcset attribute for responsive images")
+            hints.append("Check og:image, twitter:image meta tags")
+            hints.append("Check JSON-LD ImageObject, image array")
+            hints.append("Check data-product-image, data-image-url attributes")
+            hints.append("Look for image gallery containers with data-gallery or data-images")
+        
+        # SKU/ID fields
+        elif "sku" in field_lower or "id" in field_lower or "code" in field_lower:
+            hints.append("Check data-sku, data-code, data-product-id attributes")
+            hints.append("Check meta tags: product:retailer_item_id, og:product:retailer_item_id")
+            hints.append("Check URL parameters: ?sku=, ?id=, ?productId=")
+            hints.append("Check hidden inputs: <input type='hidden' name='sku'>")
+            hints.append("Check schema.org sku, productID fields")
+            hints.append("Check itemprop='sku' microdata")
+        
+        # Variant fields
+        elif "variant" in field_lower or "color" in field_lower or "size" in field_lower:
+            hints.append("Check <select> dropdowns with option values")
+            hints.append("Check data-variants JSON attribute")
+            hints.append("Check button groups with data-colour, data-size attributes")
+            hints.append("Check data-variant-id, data-option attributes")
+            hints.append("Look for variant picker UI: .variant-selector, .product-options")
+            hints.append("Check JavaScript product.variants, product.options")
+        
+        # Description fields
+        elif "description" in field_lower:
+            hints.append("Check meta description tag: <meta name='description'>")
+            hints.append("Check itemprop='description' microdata")
+            hints.append("Check <div class='description'>, .product-description, .product-details")
+            hints.append("Check <p> tags near product title")
+            hints.append("Check schema.org description field")
+            hints.append("Look for 'ABOUT' tabs or description sections")
+        
+        # Stock/availability fields
+        elif "stock" in field_lower or "availability" in field_lower:
+            hints.append("Check data-stock, data-inventory attributes")
+            hints.append("Check schema.org availability, availabilityStarts, availabilityEnds")
+            hints.append("Look for 'in stock', 'out of stock', 'available', 'unavailable' text patterns")
+            hints.append("Check .stock-status, .availability classes")
+            hints.append("Check meta availabilityStatus")
+        
+        # Review fields
+        elif "review" in field_lower or "rating" in field_lower:
+            hints.append("Check schema.org Review, AggregateRating")
+            hints.append("Check .review-count, .rating, .stars classes")
+            hints.append("Check data-reviews, data-rating attributes")
+            hints.append("Look for star rating UI elements")
+            hints.append("Check itemprop='aggregateRating', 'review' microdata")
+        
+        # Default hints for unknown fields
+        if not hints:
+            hints.append("Check data-* attributes matching field name")
+            hints.append("Check meta tags with property matching field name")
+            hints.append("Check schema.org fields matching field name")
+            hints.append("Check classes/IDs containing field name")
+        
+        return " | ".join(hints)
+    
+    def _generate_enhanced_retry_prompt(self, original_prompt: str, missing_fields: list[str], schema: dict, html_preview: str, schema_errors: list[str] = None) -> str:
+        """
+        Generate an enhanced retry prompt focusing on missing fields.
+        
+        Args:
+            original_prompt: Original extraction prompt
+            missing_fields: List of field names that were missing/null
+            schema: Expected schema dictionary
+            html_preview: Preview of HTML content (first 2000 chars)
+            schema_errors: Optional list of schema validation errors
+            
+        Returns:
+            Enhanced prompt string with field-specific hints
+        """
+        # Build field-specific hints
+        field_hints = []
+        for field_name in missing_fields:
+            field_schema = schema.get(field_name, {})
+            hints = self._get_field_extraction_hints(field_name, field_schema)
+            field_hints.append(f"- {field_name}: {hints}")
+        
+        field_hints_str = "\n".join(field_hints)
+        
+        # Build schema error messages if any
+        schema_errors_str = ""
+        if schema_errors:
+            schema_errors_str = f"\n\nSCHEMA STRUCTURE ERRORS FOUND:\n" + "\n".join(f"- {err}" for err in schema_errors) + "\n"
+            schema_errors_str += "\nCRITICAL: Fix the structure. For example:\n"
+            schema_errors_str += "- If schema requires variants.colors, return: {\"variants\": {\"colors\": [...]}}\n"
+            schema_errors_str += "- NOT: {\"variants.colors\": [...]} or {\"colors\": [...]}\n"
+        
+        # Build enhanced prompt
+        enhanced_prompt = f"""CRITICAL RETRY: You missed {len(missing_fields)} field(s). Look VERY carefully in the HTML.
+
+MISSING FIELDS THAT MUST BE EXTRACTED:
+{field_hints_str}
+{schema_errors_str}
+EXTRACTION STRATEGY:
+1. Search the HTML for each missing field using the hints above
+2. Check data-* attributes (data-price, data-sku, data-image, etc.)
+3. Check meta tags (<meta name="...", property="...">)
+4. Check schema.org microdata (itemtype, itemprop attributes)
+5. Check JSON-LD structured data (script type="application/ld+json")
+6. Check JavaScript variables (window.product, window.productData)
+7. Look for patterns: currency symbols + numbers for prices, <img> tags for images
+
+HTML PREVIEW (first 2000 chars - full HTML follows):
+{html_preview[:2000]}...
+
+{original_prompt}
+
+REMEMBER: Return null ONLY if the field is truly not present in the HTML after checking ALL sources above."""
+        
+        return enhanced_prompt
+    
+    def _validate_nested_structure(self, data: dict, schema: dict) -> list[str]:
+        """
+        Validate nested objects/arrays match schema structure.
+        
+        Args:
+            data: Extracted product data dictionary
+            schema: Expected schema dictionary
+            
+        Returns:
+            List of structural issues found
+        """
+        issues = []
+        
+        # Check for variants structure
+        if "variants" in schema:
+            if "variants" not in data:
+                issues.append("Missing 'variants' object")
+            elif not isinstance(data["variants"], dict):
+                issues.append("'variants' should be an object, not array or primitive")
+            else:
+                variants_schema = schema["variants"]
+                if isinstance(variants_schema, dict):
+                    # Check colors
+                    if "colors" in variants_schema:
+                        if "colors" not in data["variants"]:
+                            issues.append("Missing 'variants.colors' array")
+                        elif data["variants"]["colors"] is None:
+                            # None is acceptable for optional fields - will be counted in completeness, not structure
+                            pass
+                        elif not isinstance(data["variants"]["colors"], list):
+                            issues.append("'variants.colors' should be an array")
+                        elif data["variants"]["colors"] and len(data["variants"]["colors"]) > 0:
+                            # Only validate item types if array is not empty
+                            # Be lenient - if items are strings (coerced from string), that's acceptable for optional fields
+                            first_item = data["variants"]["colors"][0]
+                            if not isinstance(first_item, dict):
+                                # Check if this is a required field - if optional, be lenient
+                                colors_schema = variants_schema.get("colors", "")
+                                is_required = "required" in str(colors_schema).lower()
+                                # variants.colors is optional (no variants = empty array is fine)
+                                # So we accept string arrays - they were coerced from single strings
+                                # Only warn if it's explicitly required AND has wrong structure
+                                if is_required:
+                                    issues.append("'variants.colors' array items should be objects with name/code/image_url")
+                                # For optional fields (most common case), accept any array structure
+                    
+                    # Check sizes
+                    if "sizes" in variants_schema:
+                        if "sizes" not in data["variants"]:
+                            issues.append("Missing 'variants.sizes' array")
+                        elif data["variants"]["sizes"] is None:
+                            # None is acceptable for optional fields
+                            pass
+                        elif not isinstance(data["variants"]["sizes"], list):
+                            issues.append("'variants.sizes' should be an array")
+                        elif data["variants"]["sizes"] and len(data["variants"]["sizes"]) > 0 and not isinstance(data["variants"]["sizes"][0], dict):
+                            issues.append("'variants.sizes' array items should be objects with name/code/price")
+        
+        # Check for specifications structure
+        if "specifications" in schema:
+            if "specifications" not in data:
+                issues.append("Missing 'specifications' object")
+            elif not isinstance(data["specifications"], dict):
+                issues.append("'specifications' should be an object")
+        
+        # Check for reviews structure
+        if "reviews" in schema:
+            if "reviews" not in data:
+                issues.append("Missing 'reviews' object")
+            elif not isinstance(data["reviews"], dict):
+                issues.append("'reviews' should be an object")
+        
+        # Check for flat fields that should be nested
+        for key in data.keys():
+            if '.' in key:
+                parent = key.split('.')[0]
+                if parent in schema:
+                    issues.append(f"Found flat field '{key}' but schema expects nested structure under '{parent}'")
+        
+        return issues
+    
+    def _build_standardized_prompt(self, schema: dict, content: str, content_type: str, structured_data: dict = None, 
+                                   site_hints: str = "", is_listing: bool = False, example_perfect: dict = None, 
+                                   example_bad: dict = None, field_hints: str = "") -> str:
+        """
+        Build a standardized prompt using the prompt engineering template.
+        
+        Args:
+            schema: Extraction schema dictionary
+            content: HTML or text content to extract from
+            content_type: "HTML" or "text"
+            structured_data: Optional structured data (JSON-LD, microdata)
+            site_hints: Optional site structure hints string
+            is_listing: True if extracting from listing page, False for detail page
+            example_perfect: Optional example of perfect output
+            example_bad: Optional example of bad output (common mistakes)
+            field_hints: Optional field-specific extraction hints
+            
+        Returns:
+            Standardized prompt string
+        """
+        compact_schema = self._compact_schema(schema)
+        
+        # Build structured data string
+        structured_data_str = ""
+        if structured_data:
+            structured_data_str = f"\nStructured data (use if available): {json.dumps(structured_data, separators=(',', ':'))}\n"
+        
+        # Build site hints section
+        site_hints_section = ""
+        if site_hints:
+            site_hints_section = f"\n{site_hints}\n"
+        
+        # Build example sections
+        example_perfect_section = ""
+        if example_perfect:
+            example_perfect_section = f"""
+# PERFECT EXAMPLE OUTPUT
+```json
+{json.dumps(example_perfect, indent=2)}
+```"""
+        
+        example_bad_section = ""
+        if example_bad:
+            example_bad_section = f"""
+# COMMON MISTAKES TO AVOID (DON'T DO THIS)
+```json
+{json.dumps(example_bad, indent=2)}
+```"""
+        else:
+            # Default bad example for nested structures
+            if not is_listing:
+                example_bad_section = """
+# COMMON MISTAKES TO AVOID (DON'T DO THIS)
+```json
+{
+  "gallery_images": "https://example.com/image.jpg",  // WRONG: string instead of array
+  "variants.colors": ["red", "blue"],  // WRONG: flat structure instead of nested
+  "variants": "colors: [...]",  // WRONG: string instead of object
+  "variants": {
+    "colors": ["red", "blue"]  // WRONG: array of strings instead of array of objects
+  },
+  "specifications": {
+    "materials": ["wood", "metal"]  // OK: array is fine, but string is also OK per schema
+  }
+}
+```
+Correct structure:
+```json
+{
+  "gallery_images": ["https://example.com/image1.jpg", "https://example.com/image2.jpg"],  // Array of strings
+  "variants": {
+    "colors": [
+      {"name": "Red", "code": "RED", "image_url": "https://...", "stock": 10, "availability": "available"},
+      {"name": "Blue", "code": "BLUE", "image_url": "https://...", "stock": 5, "availability": "available"}
+    ],  // Array of objects with name, code, image_url, stock, availability
+    "sizes": [
+      {"name": "Small", "code": "S", "price": 10, "currency": "USD", "stock": 20, "availability": "available"}
+    ]
+  },
+  "specifications": {
+    "materials": "Wood and metal"  // String is OK, or ["Wood", "Metal"] array is also OK
+  }
+}
+```"""
+        
+        # Build extraction checklist
+        extraction_checklist = ""
+        if field_hints:
+            extraction_checklist = f"""
+# EXTRACTION CHECKLIST
+{field_hints}"""
+        elif is_listing:
+            extraction_checklist = """
+# EXTRACTION CHECKLIST
+- Extract ALL products from the content
+- Prices should be numbers (not strings with currency symbols)
+- Images should be absolute URLs
+- Remove duplicate descriptions (if same text appears multiple times, use it ONCE)
+- Return null if field is truly missing"""
+        else:
+            extraction_checklist = """
+# EXTRACTION CHECKLIST
+- Extract ONLY the MAIN product, NOT related/similar products
+- Use structured data FIRST if available (most accurate)
+- gallery_images: MUST be array of strings (URLs), NOT a single string
+- variants.colors: MUST be array of objects with {name, code, image_url, stock, availability}, NOT array of strings
+- variants.sizes: MUST be array of objects with {name, code, price, currency, stock, availability}
+- specifications.materials: Can be string OR array (both are valid per schema)
+- Nested fields MUST match structure: {"variants": {"colors": [...]}} NOT flat "variants.colors"
+- Don't invent data - if not in HTML, return null
+- Check data-* attributes, meta tags, schema.org microdata, JavaScript variables
+- If variants don't exist, use: "variants": {"colors": null, "sizes": null} NOT "variants": null"""
+        
+        # Build task description
+        if is_listing:
+            task_desc = "Extract products from the content below into EXACTLY this structure. Return a JSON array."
+        else:
+            task_desc = "Extract product information from the content below into EXACTLY this structure. Return a single JSON object."
+        
+        # Build the standardized prompt
+        prompt = f"""# CONTEXT
+You are extracting product data from an e-commerce site.{site_hints_section}{example_perfect_section}
+
+# TASK
+{task_desc}
+
+# STRICT RULES
+- Return ONLY valid JSON, no preamble or explanation
+- Missing data should be null, not empty string or omitted
+- Nested fields MUST match structure: {{"variants": {{"colors": [...]}}}} NOT flat array
+- Don't invent data - if not in HTML, return null
+- Arrays should contain objects with consistent shape
+- Prices should be numbers (numeric values)
+- Images should be absolute URLs
+{example_bad_section}{extraction_checklist}
+
+# HTML CONTENT
+{content}
+
+# SCHEMA (REPEAT FOR REINFORCEMENT)
+Fields: {compact_schema}
+{structured_data_str}
+
+Return ONLY the JSON output:
+```json
+```"""
+        
+        return prompt
+    
+    def _format_site_hints(self, hints: dict) -> str:
+        """
+        Format site hints dictionary into readable AI instruction string.
+        
+        Args:
+            hints: Dictionary of site structure hints
+            
+        Returns:
+            Formatted string with site hints
+        """
+        if not hints:
+            return ""
+        
+        formatted = []
+        
+        if hints.get('has_schema_org'):
+            formatted.append("- Site uses schema.org Product markup - prioritize itemtype/itemprop attributes")
+        
+        if hints.get('price_pattern'):
+            patterns = hints['price_pattern']
+            if isinstance(patterns, list) and patterns:
+                formatted.append(f"- Prices are typically in: {', '.join(patterns[:3])}")
+        
+        if hints.get('variant_method'):
+            formatted.append(f"- Product variants use: {hints['variant_method']}")
+        
+        if hints.get('image_strategy'):
+            strategies = hints['image_strategy']
+            if isinstance(strategies, list) and strategies:
+                formatted.append(f"- Images found via: {', '.join(strategies[:3])}")
+        
+        if hints.get('sku_location'):
+            locations = hints['sku_location']
+            if isinstance(locations, list) and locations:
+                formatted.append(f"- SKU/ID found in: {', '.join(locations[:3])}")
+        
+        if hints.get('stock_indicators'):
+            indicators = hints['stock_indicators']
+            if isinstance(indicators, list) and indicators:
+                formatted.append(f"- Stock status found via: {', '.join(indicators[:2])}")
+        
+        if hints.get('description_location'):
+            locations = hints['description_location']
+            if isinstance(locations, list) and locations:
+                formatted.append(f"- Descriptions found in: {', '.join(locations[:2])}")
+        
+        if hints.get('review_patterns'):
+            patterns = hints['review_patterns']
+            if isinstance(patterns, list) and patterns:
+                formatted.append(f"- Reviews found via: {', '.join(patterns[:2])}")
+        
+        if hints.get('spec_table_format'):
+            formatted.append(f"- Specifications use: {hints['spec_table_format']}")
+        
+        if hints.get('currency'):
+            formatted.append(f"- Currency: {hints['currency']}")
+        
+        confidence = hints.get('confidence', 'unknown')
+        if confidence == 'low':
+            formatted.append("- ⚠ Note: Site patterns vary - use generic extraction strategies")
+        
+        if formatted:
+            return "SITE STRUCTURE CONTEXT (use this to guide your extraction):\n" + "\n".join(formatted)
+        return ""
+    
+    def _calculate_product_page_confidence(self, soup: BeautifulSoup, url: str) -> tuple[int, str]:
+        """
+        Calculate confidence score (0-100) that a page is a product detail page.
+        
+        Args:
+            soup: BeautifulSoup object of the page
+            url: Page URL
+            
+        Returns:
+            Tuple of (score 0-100, reasoning string)
+        """
+        score = 0
+        reasons = []
+        
+        # Positive signals (add points)
+        if soup.find(attrs={'data-product-id': True}):
+            score += 20
+            reasons.append("data-product-id found")
+        
+        if soup.find(attrs={'data-sku': True}) or soup.find(attrs={'data-code': True}):
+            score += 20
+            reasons.append("data-sku/data-code found")
+        
+        # Check for "add to cart" text/buttons
+        page_text_lower = soup.get_text().lower()[:2000]
+        if 'add to cart' in page_text_lower or 'buy now' in page_text_lower:
+            score += 15
+            reasons.append("add to cart/buy now found")
+        
+        # Check for variant pickers
+        if soup.find('select', attrs={'name': re.compile(r'variant|size|color', re.I)}):
+            score += 15
+            reasons.append("variant picker found")
+        elif soup.find_all(attrs={'data-variant': True}) or soup.find_all(attrs={'data-colour': True}):
+            score += 15
+            reasons.append("variant attributes found")
+        
+        # Product URL patterns
+        url_lower = url.lower()
+        product_paths = ['/p/', '/pd/', '/product/', '/dp/', '/item/', '/products/']
+        if any(path in url_lower for path in product_paths):
+            score += 10
+            reasons.append("product URL pattern")
+        
+        # Price found
+        has_price = bool(
+            soup.find(attrs={'data-price'}) or
+            soup.find(attrs={'itemprop': re.compile(r'price', re.I)}) or
+            soup.select_one('.price, [class*="price"], [id*="price"], [data-price]') or
+            re.search(r'[\$£€¥]\s*\d+', page_text_lower)
+        )
+        if has_price:
+            score += 15
+            reasons.append("price found")
+        
+        # SKU found
+        has_sku = bool(
+            soup.find(attrs={'data-sku'}) or
+            soup.find(attrs={'data-code'}) or
+            soup.find(attrs={'itemprop': re.compile(r'sku', re.I)})
+        )
+        if has_sku:
+            score += 15
+            reasons.append("SKU found")
+        
+        # Product container found
+        has_product_container = bool(
+            soup.select_one('[data-product], [class*="product"], [id*="product"], .product-detail') or
+            soup.find(attrs={'itemtype': re.compile(r'schema\.org/Product', re.I)})
+        )
+        if has_product_container:
+            score += 15
+            reasons.append("product container found")
+        
+        # Negative signals (subtract points)
+        # Check URL for non-product paths
+        from urllib.parse import urlparse
+        parsed_url = urlparse(url)
+        path_parts = [p.lower() for p in parsed_url.path.strip('/').split('/') if p]
+        
+        non_product_paths = ['blog', 'category', 'search', 'stores', 'store', 'contact', 
+                            'help', 'faq', 'about', 'info', 'information', 'business', 'service']
+        if any(part in non_product_paths for part in path_parts):
+            score -= 30
+            reasons.append(f"non-product path: {', '.join([p for p in path_parts if p in non_product_paths][:2])}")
+        
+        # Check for login/register forms - but only penalize if they're the MAIN content AND no product data
+        # Login forms in headers/navbars are common and shouldn't disqualify product pages
+        # If we have strong product signals (price + container), ignore login forms entirely
+        if not (has_price and has_product_container):
+            login_forms = soup.find_all('form', attrs={'action': re.compile(r'login|register|sign.*in', re.I)})
+            if login_forms:
+                # Check if login form is in header/navbar (common, OK) or main content (bad)
+                main_content = soup.find('main') or soup.find('article') or soup.find(id=re.compile(r'content|main', re.I))
+                forms_in_main_content = False
+                
+                for form in login_forms:
+                    # Check if form is in header/navbar - these are OK
+                    form_parent = form.find_parent(['header', 'nav'])
+                    if form_parent:
+                        # Form is in header/navbar - this is normal, don't penalize
+                        continue
+                    
+                    # Check parent divs/sections for header/navbar indicators
+                    form_parent = form.find_parent(['div', 'section'])
+                    if form_parent:
+                        parent_classes = ' '.join(form_parent.get('class', [])).lower()
+                        parent_id = (form_parent.get('id') or '').lower()
+                        # If form is in header/navbar, it's OK
+                        if 'header' in parent_classes or 'nav' in parent_classes or 'header' in parent_id or 'nav' in parent_id:
+                            continue
+                    
+                    # If form is in main content area, it's suspicious
+                    if main_content:
+                        # Check if form is descendant of main content
+                        if form in main_content.find_all('form'):
+                            forms_in_main_content = True
+                            break
+                    else:
+                        # No main content found - check if form takes up significant space (likely main content)
+                        form_text = form.get_text(strip=True)
+                        if len(form_text) > 100:  # Substantial form content
+                            forms_in_main_content = True
+                            break
+                
+                # Only penalize if login form is in main content AND no product data (likely login page)
+                if forms_in_main_content and not (has_price or has_sku or has_product_container):
+                    score -= 30
+                    reasons.append("login form in main content, no product data")
+                elif forms_in_main_content:
+                    # Has product data but login form in main - slight penalty only
+                    score -= 5
+                    reasons.append("login form in main content (minor)")
+                # If login form is only in header/navbar, don't penalize (this is normal for e-commerce sites)
+        
+        # Business/service indicators without product data
+        if not (has_price or has_sku or has_product_container):
+            business_indicators = [
+                'business service', 'corporate service', 'hotels and restaurants',
+                'weekly service', 'consultation', 'bespoke service'
+            ]
+            if any(indicator in page_text_lower for indicator in business_indicators):
+                score -= 20
+                reasons.append("business/service content without product data")
+        
+        # Ensure score is between 0 and 100
+        score = max(0, min(100, score))
+        
+        reasoning_str = ", ".join(reasons[:5]) if reasons else "no clear indicators"
+        
+        return score, reasoning_str
+    
+    def _extract_js_product_data(self, soup: BeautifulSoup) -> Dict:
+        """
+        Extract product data from JavaScript variables (Phase 6 - Edge Cases).
+        Handles platform-specific patterns: Shopify, WooCommerce, Magento, etc.
+        
+        Args:
+            soup: BeautifulSoup object
+            
+        Returns:
+            Dictionary with extracted JS product data
+        """
+        js_data = {}
+        
+        try:
+            import config
+            extract_js = getattr(config, 'EXTRACT_JS_PRODUCT_DATA', True)
+        except (ImportError, AttributeError):
+            extract_js = os.getenv("EXTRACT_JS_PRODUCT_DATA", "true").lower() == "true"
+        
+        if not extract_js:
+            return js_data
+        
+        # Platform-specific JS patterns
+        js_patterns = [
+            (r'window\.productData\s*=\s*({.*?});', 'window.productData'),
+            (r'window\.__INITIAL_STATE__\s*=\s*({.*?});', 'window.__INITIAL_STATE__'),
+            (r'var\s+product\s*=\s*({.*?});', 'var product'),
+            (r'window\.theme\.product\s*=\s*({.*?});', 'window.theme.product (Shopify)'),
+            (r'var\s+wc_add_to_cart_params\s*=\s*({.*?});', 'wc_add_to_cart_params (WooCommerce)'),
+            (r'window\.productConfig\s*=\s*({.*?});', 'window.productConfig (Magento)'),
+            (r'product\s*:\s*({.*?}),', 'product object'),
+            (r'"product"\s*:\s*({.*?})', 'product JSON'),
+        ]
+        
+        # Find all script tags
+        script_tags = soup.find_all('script')
+        for script in script_tags:
+            if not script.string:
+                continue
+            
+            script_text = script.string
+            
+            # Skip JSON-LD scripts (already handled)
+            if script.get('type') == 'application/ld+json':
+                continue
+            
+            # Try each pattern
+            for pattern, pattern_name in js_patterns:
+                matches = re.finditer(pattern, script_text, re.DOTALL)
+                for match in matches:
+                    try:
+                        js_obj_str = match.group(1)
+                        
+                        # Try parsing strategies in order
+                        parsed_data = None
+                        
+                        # Strategy 1: json.loads()
+                        try:
+                            parsed_data = json.loads(js_obj_str)
+                        except json.JSONDecodeError:
+                            pass
+                        
+                        # Strategy 2: Try json5 (if available) - handles trailing commas, comments
+                        if parsed_data is None:
+                            try:
+                                import json5
+                                parsed_data = json5.loads(js_obj_str)
+                            except (ImportError, Exception):
+                                pass
+                        
+                        # Strategy 3: ast.literal_eval() - safer than eval()
+                        if parsed_data is None:
+                            try:
+                                import ast
+                                parsed_data = ast.literal_eval(js_obj_str)
+                            except (ValueError, SyntaxError):
+                                pass
+                        
+                        # Strategy 4: Regex extraction of key-value pairs
+                        if parsed_data is None:
+                            # Extract simple key-value pairs
+                            kv_pattern = r'["\']?(\w+)["\']?\s*:\s*["\']?([^,"\']+)["\']?'
+                            kv_matches = re.findall(kv_pattern, js_obj_str[:5000])  # Limit to first 5k chars
+                            if kv_matches:
+                                parsed_data = dict(kv_matches[:20])  # Limit to 20 pairs
+                        
+                        if parsed_data and isinstance(parsed_data, dict):
+                            # Merge into js_data, prioritizing new data
+                            js_data.update(parsed_data)
+                            print(f"  ✓ Extracted JS product data from {pattern_name}")
+                            break  # Found data, move to next script
+                    except Exception as e:
+                        continue
+        
+        return js_data
+    
     def _extract_structured_data(self, soup: BeautifulSoup) -> Dict:
         """
         Extract structured data (JSON-LD, microdata, schema.org) from HTML.
         This data is highly accurate and should be preserved.
+        Also extracts JavaScript product data (Phase 6).
         
         Args:
             soup: BeautifulSoup object
@@ -665,6 +1825,11 @@ class ProductScraper:
             Dictionary with structured data
         """
         structured_data = {}
+        
+        # Extract JS product data (Phase 6)
+        js_data = self._extract_js_product_data(soup)
+        if js_data:
+            structured_data['js_product_data'] = js_data
         
         # Extract JSON-LD scripts - keep only essential fields
         try:
@@ -912,7 +2077,212 @@ class ProductScraper:
         
         # Last resort: just cut at max_length
         return html[:max_length] + '<!-- Content truncated -->'
+    
+    def _enforce_token_budget(self, content: str, max_tokens: int = 30000) -> tuple[str, bool]:
+        """
+        Enforce token budget with smart truncation.
+        Returns tuple of (truncated_content, needs_two_pass)
         
+        Args:
+            content: Content to check/enforce budget on
+            max_tokens: Maximum tokens allowed (default 30000)
+            
+        Returns:
+            Tuple of (content, needs_two_pass) where needs_two_pass indicates if two-pass strategy should be used
+        """
+        # Rough estimate: 1 token ≈ 4 characters
+        estimated_tokens = len(content) / 4
+        
+        if estimated_tokens <= max_tokens:
+            return content, False
+        
+        # If content exceeds token budget significantly (>2x), suggest two-pass
+        if estimated_tokens > max_tokens * 2:
+            print(f"⚠ Content exceeds token budget ({estimated_tokens:.0f} tokens > {max_tokens}), will use two-pass strategy")
+            return content, True
+        
+        # Otherwise, truncate intelligently
+        max_chars = max_tokens * 4
+        print(f"⚠ Content exceeds token budget ({estimated_tokens:.0f} tokens > {max_tokens}), truncating to {max_chars:,} chars")
+        
+        if '<' in content[:100]:  # HTML content
+            truncated = self._smart_truncate_html(content, max_chars)
+        else:  # Text content
+            truncated = self._prioritize_content(content, max_chars, is_listing=False)
+        
+        return truncated, False
+    
+    def _extract_priority_content(self, soup: BeautifulSoup) -> tuple[str, str, str]:
+        """
+        Extract content using 3-tier priority system for product detail pages.
+        
+        Returns:
+            Tuple of (priority_1_content, priority_2_content, priority_3_content)
+            - Priority 1: Always keep (schema.org, data-* attributes, main product container, price/title/SKU)
+            - Priority 2: Truncate/summarize (reviews text, related products, duplicate content)
+            - Priority 3: Remove if space needed (navigation, footer, unrelated sidebars)
+        """
+        priority_1_elements = []
+        priority_2_elements = []
+        priority_3_elements = []
+        best_container = None
+        
+        # Priority 1: Critical product data (NEVER truncate)
+        # Schema.org Product data
+        schema_products = soup.find_all(attrs={'itemtype': re.compile(r'schema\.org/Product', re.I)})
+        for elem in schema_products:
+            priority_1_elements.append(elem)
+        
+        # Elements with ANY data-* attributes (preserve ALL data-*)
+        # Use lambda to find all elements with data-* attributes
+        data_attr_elements = soup.find_all(lambda tag: tag.attrs and any(attr.startswith('data-') for attr in tag.attrs.keys()))
+        for elem in data_attr_elements:
+            priority_1_elements.append(elem)
+            # Include parent container if it's product-related
+            parent = elem.find_parent(['div', 'section', 'article'])
+            if parent and ('product' in str(parent.get('class', [])).lower() or 'product' in str(parent.get('id', '')).lower()):
+                if parent not in priority_1_elements:
+                    priority_1_elements.append(parent)
+        
+        # Image galleries and carousels (CRITICAL - must preserve)
+        # Splide carousels (common image gallery library)
+        splide_galleries = soup.select('[id*="splide"], [class*="splide"], [data-splide]')
+        priority_1_elements.extend(splide_galleries)
+        
+        # Generic image galleries
+        gallery_selectors = [
+            '[id*="gallery"]', '[class*="gallery"]', '[id*="carousel"]', '[class*="carousel"]',
+            '[id*="slider"]', '[class*="slider"]', '[id*="images"]', '[class*="images"]',
+            '[data-gallery]', '[data-carousel]', '[data-slider]'
+        ]
+        for selector in gallery_selectors:
+            try:
+                galleries = soup.select(selector)
+                for gallery in galleries:
+                    # Only include if it has multiple images (actual gallery, not single image)
+                    images = gallery.find_all('img')
+                    if len(images) >= 2:
+                        priority_1_elements.append(gallery)
+                        # Also include parent container if it's a gallery wrapper
+                        parent = gallery.find_parent(['div', 'section', 'article'])
+                        if parent and ('gallery' in str(parent.get('class', [])).lower() or 'gallery' in str(parent.get('id', '')).lower()):
+                            if parent not in priority_1_elements:
+                                priority_1_elements.append(parent)
+            except Exception:
+                continue
+        
+        # Product images (all images in product context)
+        # Find images that are likely product images (not icons, logos, etc.)
+        product_images = soup.select('img[src*="product"], img[alt*="product"], img[data-product-image], img[data-image]')
+        for img in product_images:
+            priority_1_elements.append(img)
+            # Include parent container
+            parent = img.find_parent(['div', 'section', 'article', 'figure', 'picture'])
+            if parent and parent not in priority_1_elements:
+                priority_1_elements.append(parent)
+        
+        # Main product container (find largest one)
+        product_container_selectors = [
+            '#or17prod', '[data-product]', '[class*="product-detail"]', 
+            '[id*="product-detail"]', '.product-single', '.woocommerce-product',
+            '[itemtype*="Product"]'
+        ]
+        best_size = 0
+        for selector in product_container_selectors:
+            try:
+                containers = soup.select(selector)
+                for container in containers:
+                    size = len(container.get_text(strip=True))
+                    if size > best_size:
+                        best_container = container
+                        best_size = size
+            except Exception:
+                continue
+        
+        if best_container and best_container not in priority_1_elements:
+            priority_1_elements.append(best_container)
+        
+        # Price elements
+        price_elements = soup.select('.price, [class*="price"], [id*="price"], [data-price]')
+        priority_1_elements.extend(price_elements)
+        
+        # Title/SKU elements
+        title_sku = soup.select('h1, h2, [data-name], [data-code], [data-sku]')
+        priority_1_elements.extend(title_sku)
+        
+        # Priority 2: Secondary data (summarize if needed)
+        # Review sections (keep count/average, drop review text)
+        review_sections = soup.select('[class*="review"], [id*="review"], [class*="rating"]')
+        priority_2_elements.extend(review_sections)
+        
+        # Related products sections
+        related_products = soup.select('[class*="related"], [class*="similar"], [id*="related"], [id*="alternative"]')
+        priority_2_elements.extend(related_products)
+        
+        # Priority 3: Remove if space needed
+        # Navigation, footer, sidebars
+        # IMPORTANT: Don't include galleries here - they're Priority 1!
+        nav_footer = soup.select('nav, footer, [class*="nav"], [class*="footer"], [class*="sidebar"], [id*="sidebar"]')
+        # Filter out any galleries that might have been incorrectly matched
+        nav_footer_filtered = []
+        for elem in nav_footer:
+            # Skip if it's actually a gallery (has multiple images)
+            images = elem.find_all('img')
+            if len(images) >= 2:
+                # This is a gallery, not navigation - skip it
+                continue
+            nav_footer_filtered.append(elem)
+        priority_3_elements.extend(nav_footer_filtered)
+        
+        # Build content strings - use the largest container if found
+        # Deduplicate elements while preserving order
+        seen = set()
+        unique_priority_1 = []
+        for elem in priority_1_elements:
+            elem_id = id(elem)
+            if elem_id not in seen:
+                seen.add(elem_id)
+                unique_priority_1.append(elem)
+        
+        if best_container:
+            # Use the best container and its full content
+            # But also ensure galleries are included even if not in best_container
+            priority_1_html = str(best_container)
+            
+            # Check if galleries are already in best_container
+            galleries_in_container = best_container.find_all(['div', 'section'], 
+                id=re.compile(r'splide|gallery|carousel', re.I), 
+                class_=re.compile(r'splide|gallery|carousel', re.I))
+            
+            # If no galleries found in container, add standalone galleries
+            if not galleries_in_container:
+                standalone_galleries = []
+                for elem in unique_priority_1:
+                    # Check if it's a gallery (has multiple images or gallery classes/ids)
+                    if elem != best_container:
+                        images = elem.find_all('img')
+                        elem_id = str(elem.get('id', '')).lower()
+                        elem_classes = ' '.join(elem.get('class', [])).lower()
+                        if (len(images) >= 2 or 
+                            'gallery' in elem_id or 'gallery' in elem_classes or
+                            'carousel' in elem_id or 'carousel' in elem_classes or
+                            'splide' in elem_id or 'splide' in elem_classes):
+                            standalone_galleries.append(elem)
+                
+                # Prepend galleries to ensure they're included
+                if standalone_galleries:
+                    gallery_html = '\n'.join(str(g) for g in standalone_galleries if g)
+                    priority_1_html = gallery_html + '\n' + priority_1_html
+                    print(f"  ✓ Added {len(standalone_galleries)} image galleries to Priority 1 content")
+        else:
+            # Fallback: combine all priority 1 elements
+            priority_1_html = '\n'.join(str(elem) for elem in unique_priority_1 if elem)
+        
+        priority_2_html = '\n'.join(str(elem) for elem in set(priority_2_elements) if elem)
+        priority_3_html = '\n'.join(str(elem) for elem in set(priority_3_elements) if elem)
+        
+        return priority_1_html, priority_2_html, priority_3_html
+    
     async def start_browser(self, headless=True):
         """Start Playwright browser"""
         self.playwright = await async_playwright().start()
@@ -978,8 +2348,32 @@ class ProductScraper:
                     print(f"⚠ Selector '{wait_for_selector}' not found within timeout: {e}")
                     print("Continuing with page content anyway...")
             
-            # Give page a moment to fully render
-            await asyncio.sleep(2)
+            # Give page a moment to fully render (configurable wait for JS-heavy sites)
+            try:
+                import config
+                js_wait = getattr(config, 'WAIT_FOR_JS_RENDER', 2)
+            except (ImportError, AttributeError):
+                js_wait = int(os.getenv("WAIT_FOR_JS_RENDER", "2"))
+            
+            await asyncio.sleep(js_wait)
+            
+            # Edge Case Handling (Phase 6): Detect geo-restrictions
+            try:
+                import config
+                detect_geo = getattr(config, 'DETECT_GEO_RESTRICTIONS', True)
+            except (ImportError, AttributeError):
+                detect_geo = os.getenv("DETECT_GEO_RESTRICTIONS", "true").lower() == "true"
+            
+            if detect_geo:
+                page_text = await page.inner_text('body')
+                geo_restriction_patterns = [
+                    'not available in your region',
+                    'not available in your country',
+                    'geographic restrictions',
+                    'region not supported'
+                ]
+                if any(pattern in page_text.lower() for pattern in geo_restriction_patterns):
+                    print(f"  ⚠ Warning: Page may have geo-restrictions - product data may be incomplete")
             
             # Get page content
             html = await page.content()
@@ -1099,12 +2493,70 @@ class ProductScraper:
                     print(f"  ✓ Found Schema.org container ({best_size:,} chars)")
         
         # If we found a product container, use it and ALL its children - NO filtering
+        # BUT: Also check for sibling containers with image galleries
         if product_container:
-            # Keep the ENTIRE container with ALL its content - no filtering at all
-            # This preserves descriptions, specs, tabs, reviews, FAQs, everything
-            filtered_html = str(product_container)
-            found_specific_container = True
-            print(f"  ✓ Keeping entire product container ({len(filtered_html):,} chars) - NO filtering")
+            # Try to find parent container that holds both gallery and details
+            # Look for parent with grid/flex/container classes (common layout patterns)
+            parent_container = None
+            parent = product_container.find_parent(['div', 'section', 'article', 'main'], 
+                class_=re.compile(r'grid|flex|container|row|columns|product.*container|product.*wrapper', re.I))
+            
+            if parent:
+                # Check if parent has multiple children (gallery + details)
+                children = [c for c in parent.children if hasattr(c, 'name') and c.name and c.name not in ['script', 'style']]
+                if len(children) > 1:
+                    # Check if any sibling has images (likely a gallery)
+                    has_gallery_sibling = False
+                    for child in children:
+                        if child != product_container and hasattr(child, 'find_all'):
+                            images = child.find_all('img', limit=2)
+                            if len(images) >= 2:
+                                has_gallery_sibling = True
+                                break
+                    
+                    if has_gallery_sibling:
+                        parent_container = parent
+                        print(f"  ✓ Found parent container with {len(children)} children (includes gallery + details)")
+            
+            if parent_container:
+                # Keep the entire parent (includes gallery + details)
+                filtered_html = str(parent_container)
+                found_specific_container = True
+                print(f"  ✓ Keeping parent container with gallery + details ({len(filtered_html):,} chars)")
+            else:
+                # Keep the product container, but also look for sibling image galleries
+                filtered_html = str(product_container)
+                found_specific_container = True
+                
+                # Look for sibling containers with image galleries
+                gallery_siblings = []
+                
+                # Check previous siblings (gallery often comes before details)
+                for sibling in product_container.find_previous_siblings():
+                    if hasattr(sibling, 'find_all') and hasattr(sibling, 'name') and sibling.name:
+                        images = sibling.find_all('img', limit=3)
+                        if len(images) >= 2:  # Has at least 2 images
+                            gallery_siblings.append(sibling)
+                            print(f"  ✓ Found sibling image gallery (previous) with {len(images)} images")
+                            break  # Only take first gallery found
+                
+                # Also check next siblings (some sites put gallery after)
+                if not gallery_siblings:
+                    for sibling in product_container.find_next_siblings():
+                        if hasattr(sibling, 'find_all') and hasattr(sibling, 'name') and sibling.name:
+                            images = sibling.find_all('img', limit=3)
+                            if len(images) >= 2:  # Has at least 2 images
+                                gallery_siblings.append(sibling)
+                                print(f"  ✓ Found sibling image gallery (next) with {len(images)} images")
+                                break  # Only take first gallery found
+                
+                # Prepend gallery siblings to filtered content
+                if gallery_siblings:
+                    gallery_html = ''.join(str(g) for g in gallery_siblings)
+                    filtered_html = gallery_html + filtered_html
+                    print(f"  ✓ Prepended sibling gallery ({len(gallery_html):,} chars) to product container")
+                else:
+                    print(f"  ✓ Keeping entire product container ({len(filtered_html):,} chars) - NO filtering")
         else:
             # Fallback: remove sidebars/filters from body but keep everything else
             body = soup.find('body') or soup
@@ -1218,13 +2670,69 @@ class ProductScraper:
             filtered_html = re.sub(r'\s{3,}', ' ', filtered_html)
             filtered_html = re.sub(r'>\s{2,}<', '> <', filtered_html)
         
-        final_size = len(filtered_html)
+        # Apply 3-tier priority system and token budget enforcement
+        try:
+            import config
+            use_priority_system = getattr(config, 'USE_TWO_PASS_FOR_LARGE_PAGES', True)
+            max_tokens = getattr(config, 'MAX_TOKENS_PER_REQUEST', 30000)
+            detail_max_length = getattr(config, 'DETAIL_HTML_MAX_LENGTH', 50000)
+        except (ImportError, AttributeError):
+            use_priority_system = os.getenv("USE_TWO_PASS_FOR_LARGE_PAGES", "true").lower() == "true"
+            max_tokens = int(os.getenv("MAX_TOKENS_PER_REQUEST", "30000"))
+            detail_max_length = int(os.getenv("DETAIL_HTML_MAX_LENGTH", "50000"))
+        
+        # Extract priority content
+        priority_1, priority_2, priority_3 = self._extract_priority_content(filtered_soup)
+        
+        # Estimate tokens
+        estimated_tokens = len(filtered_html) / 4
+        
+        # If content is within limits, return as-is
+        if estimated_tokens <= max_tokens and len(filtered_html) <= detail_max_length:
+            final_size = len(filtered_html)
+            reduction = ((original_size - final_size) / original_size * 100) if original_size > 0 else 0
+            print(f"✓ HTML filtered for detail page: {original_size:,} → {final_size:,} chars ({reduction:.1f}% reduction)")
+            
+            if return_soup:
+                return filtered_html, BeautifulSoup(filtered_html, 'html.parser')
+            return filtered_html
+        
+        # Content exceeds limits - use priority system
+        print(f"⚠ Content exceeds limits ({estimated_tokens:.0f} tokens, {len(filtered_html):,} chars), applying 3-tier priority system...")
+        
+        # Assemble: Always include Priority 1, add Priority 2 if space allows, skip Priority 3
+        assembled_html = priority_1
+        
+        # Add Priority 2 if we have space
+        priority_2_tokens = len(priority_2) / 4
+        remaining_tokens = max_tokens - (len(priority_1) / 4)
+        
+        if remaining_tokens > priority_2_tokens * 0.5:  # Add if we have at least 50% space for it
+            assembled_html += "\n" + priority_2
+            print(f"  ✓ Included Priority 2 content ({len(priority_2):,} chars)")
+        else:
+            # Summarize Priority 2 instead
+            if priority_2:
+                assembled_html += "\n<!-- Related products and reviews sections summarized -->"
+                print(f"  ⚠ Summarized Priority 2 content ({len(priority_2):,} chars → summary)")
+        
+        # Priority 3 is excluded (navigation, footer, etc.)
+        if priority_3:
+            print(f"  ⊘ Excluded Priority 3 content ({len(priority_3):,} chars - navigation/footer)")
+        
+        # Apply token budget enforcement
+        final_html, needs_two_pass = self._enforce_token_budget(assembled_html, max_tokens)
+        
+        final_size = len(final_html)
         reduction = ((original_size - final_size) / original_size * 100) if original_size > 0 else 0
-        print(f"✓ HTML filtered for detail page: {original_size:,} → {final_size:,} chars ({reduction:.1f}% reduction)")
+        print(f"✓ HTML filtered with priority system: {original_size:,} → {final_size:,} chars ({reduction:.1f}% reduction)")
+        
+        if needs_two_pass:
+            print(f"  ℹ️  Content still large, two-pass strategy will be used if extraction fails")
         
         if return_soup:
-            return filtered_html, BeautifulSoup(filtered_html, 'html.parser')
-        return filtered_html
+            return final_html, BeautifulSoup(final_html, 'html.parser')
+        return final_html
     
     def filter_html_for_products(self, html: str, return_soup: bool = False) -> str | tuple[str, BeautifulSoup]:
         """
@@ -1494,7 +3002,7 @@ class ProductScraper:
         
         content, structured_data = self._filtered_content_cache[cache_key]
         
-        # Debug: Save filtered content for inspection
+        # Debug: Save filtered content for inspection (legacy)
         try:
             import config
             debug_html = getattr(config, 'DEBUG_HTML', False)
@@ -1506,29 +3014,19 @@ class ProductScraper:
                 f.write(content)
             print("  💡 Debug: Saved filtered content to filtered_html_debug.html")
         
-        # Use compact schema to save tokens
-        compact_schema = self._compact_schema(extraction_schema)
+        # Build standardized prompt using prompt engineering template
+        site_hints_str = ""
+        if hasattr(self, 'site_hints') and self.site_hints:
+            site_hints_str = self._format_site_hints(self.site_hints) if hasattr(self, '_format_site_hints') else ""
         
-        # Build optimized prompt
-        structured_data_str = ""
-        if structured_data:
-            structured_data_str = f"\nStructured data (use if available): {json.dumps(structured_data, separators=(',', ':'))}\n"
-        
-        prompt = f"""Extract products from {content_type.lower()}. Return JSON array only.
-
-Fields: {compact_schema}
-{structured_data_str}Rules:
-- Use Structured data FIRST if available (most accurate)
-- Extract ALL products from content
-- Prices=numbers. Images=absolute URLs
-- Description: NO DUPLICATES. If same text appears multiple times, use it ONCE only
-- Remove duplicate sentences/paragraphs from descriptions
-- null if truly missing
-
-{content_type}:
-{content}
-
-JSON only."""
+        prompt = self._build_standardized_prompt(
+            schema=extraction_schema,
+            content=content,
+            content_type=content_type,
+            structured_data=structured_data,
+            site_hints=site_hints_str,
+            is_listing=True
+        )
 
         # Retry logic with exponential backoff
         for attempt in range(max_retries):
@@ -1554,7 +3052,232 @@ JSON only."""
                 if len(products) == 0:
                     print("⚠ Warning: No products extracted. Response preview:")
                     print(raw_response_text[:500] + "..." if len(raw_response_text) > 500 else raw_response_text)
+                    return products
                 
+                # VALIDATION & RETRY LOGIC (Phase 1)
+                try:
+                    import config
+                    enable_validation = getattr(config, 'ENABLE_VALIDATION', True)
+                    min_completeness = getattr(config, 'MIN_COMPLETENESS_SCORE', 0.5)
+                    max_extraction_retries = getattr(config, 'MAX_EXTRACTION_RETRIES', 2)
+                    retry_backoff = getattr(config, 'RETRY_BACKOFF_SECONDS', [2, 5])
+                except (ImportError, AttributeError):
+                    enable_validation = os.getenv("ENABLE_VALIDATION", "true").lower() == "true"
+                    min_completeness = float(os.getenv("MIN_COMPLETENESS_SCORE", "0.5"))
+                    max_extraction_retries = int(os.getenv("MAX_EXTRACTION_RETRIES", "2"))
+                    retry_backoff = [2, 5]
+                
+                if enable_validation and len(products) > 0:
+                    # Validate each product and retry if needed
+                    validated_products = []
+                    url_hash = str(hash(html))[:16]  # Use hash of HTML as identifier
+                    batch_needs_retry = False
+                    retry_reason = ""
+                    
+                    for product_idx, product in enumerate(products):
+                        # Auto-fix type mismatches before validation
+                        product = self._coerce_schema_types(product, extraction_schema)
+                        products[product_idx] = product  # Update in-place
+                        
+                        # Schema validation first
+                        schema_valid, schema_errors = self._validate_against_schema(product, extraction_schema)
+                        nested_issues = self._validate_nested_structure(product, extraction_schema)
+                        all_schema_errors = schema_errors + nested_issues
+                        
+                        # Calculate completeness
+                        completeness_score, missing_required, missing_optional = self._calculate_completeness_score(product, extraction_schema)
+                        
+                        # Track failed fields for this URL
+                        if url_hash not in self._retry_field_tracker:
+                            self._retry_field_tracker[url_hash] = set()
+                        
+                        # Filter out fields that failed 2x already (persistent failures)
+                        # Filter persistent failures by what's actually STILL missing in final response
+                        tracked_failures = self._retry_field_tracker.get(url_hash, set())
+                        persistent_failures = []
+                        for field in tracked_failures:
+                            # Check if field is STILL null/empty in final response
+                            value = self._get_nested_field(product, field)
+                            # Only mark as persistent if truly missing (not empty dict/array for optional fields)
+                            is_missing = (
+                                value is None or
+                                (isinstance(value, str) and value.strip() == '') or
+                                (isinstance(value, dict) and len(value) == 0 and field not in ['additional_info']) or  # Empty dict for additional_info is valid
+                                (isinstance(value, list) and len(value) == 0 and 'colors' not in field and 'sizes' not in field)  # Empty arrays for variants are valid
+                            )
+                            if is_missing:
+                                persistent_failures.append(field)
+                        
+                        missing_required_filtered = [f for f in missing_required if f not in persistent_failures]
+                        missing_optional_filtered = [f for f in missing_optional if f not in persistent_failures]
+                        
+                        # Don't adjust completeness score - use the one from _calculate_completeness_score()
+                        # The score already accounts for what's populated vs missing
+                        # Persistent failures filtering only affects which fields we retry for
+                        
+                        # Determine if retry is needed
+                        needs_retry = False
+                        
+                        # Debug logging before comparison
+                        import config as config_module
+                        if hasattr(config_module, 'DEBUG_VERBOSE_LOGGING') and config_module.DEBUG_VERBOSE_LOGGING:
+                            print(f"  🐛 DEBUG: completeness_score = {completeness_score}, type = {type(completeness_score)}")
+                            print(f"  🐛 DEBUG: min_completeness = {min_completeness}")
+                            print(f"  🐛 DEBUG: Comparison result = {completeness_score < min_completeness}")
+                        
+                        if all_schema_errors:
+                            needs_retry = True
+                            retry_reason = f"Schema structure errors: {', '.join(all_schema_errors[:3])}"
+                        elif completeness_score < min_completeness:
+                            needs_retry = True
+                            retry_reason = f"Low completeness ({completeness_score:.1%} < {min_completeness:.1%})"
+                        
+                        # Retry logic
+                        if needs_retry and attempt < max_retries - 1:
+                            # Check if we've already retried this page enough times
+                            validation_retry_count = getattr(self, '_validation_retry_count', {}).get(url_hash, 0)
+                            if validation_retry_count >= max_extraction_retries:
+                                # Max validation retries reached, accept what we have
+                                print(f"  ⚠ Product {product_idx + 1}: Max validation retries reached, accepting current result")
+                            else:
+                                # Generate enhanced retry prompt for this product
+                                html_preview = content[:2000] if len(content) > 2000 else content
+                                enhanced_prompt = self._generate_enhanced_retry_prompt(
+                                    prompt, 
+                                    missing_required_filtered + missing_optional_filtered,
+                                    extraction_schema,
+                                    html_preview,
+                                    all_schema_errors
+                                )
+                                
+                                # Update prompt for retry
+                                prompt = enhanced_prompt
+                                
+                                # Mark failed fields for tracking
+                                for field in missing_required_filtered + missing_optional_filtered:
+                                    if field in persistent_failures:
+                                        # Already failed once, mark as persistent
+                                        print(f"  ⚠ Field '{field}' failed 2x, assuming not on page")
+                                    else:
+                                        self._retry_field_tracker[url_hash].add(field)
+                                
+                                # Mark batch for retry
+                                batch_needs_retry = True
+                                if not hasattr(self, '_validation_retry_count'):
+                                    self._validation_retry_count = {}
+                                self._validation_retry_count[url_hash] = validation_retry_count + 1
+                                
+                                print(f"  ⚠ Product {product_idx + 1}: {retry_reason}. Will retry extraction...")
+                                # Don't break - continue validating other products, but mark for retry
+                        
+                        # Add metadata to product
+                        product['_metadata'] = {
+                            'extraction_quality': 'high' if completeness_score > 0.7 else 'medium' if completeness_score > 0.5 else 'low',
+                            'completeness_score': round(completeness_score, 3),
+                            'missing_fields': {
+                                'required': missing_required_filtered,
+                                'optional': missing_optional_filtered,
+                                'persistent': list(persistent_failures)
+                            },
+                            'retry_count': attempt + 1,
+                            'validation_retry_count': getattr(self, '_validation_retry_count', {}).get(url_hash, 0),
+                            'model_used': self.model_name,
+                            'schema_valid': schema_valid,
+                            'schema_errors': all_schema_errors
+                        }
+                        
+                        validated_products.append(product)
+                    
+                    # If batch needs retry, continue to next attempt
+                    if batch_needs_retry and attempt < max_retries - 1:
+                        validation_retry_count = getattr(self, '_validation_retry_count', {}).get(url_hash, 0)
+                        if validation_retry_count < max_extraction_retries:
+                            # Use backoff from config
+                            backoff_time = retry_backoff[min(validation_retry_count, len(retry_backoff) - 1)]
+                            print(f"  ⏳ Waiting {backoff_time}s before validation retry...")
+                            await asyncio.sleep(backoff_time)
+                            continue
+                    
+                    # All products validated, return them
+                    # Log persistent failures if any
+                    if url_hash in self._retry_field_tracker and self._retry_field_tracker[url_hash]:
+                        persistent_fields = list(self._retry_field_tracker[url_hash])
+                        print(f"  ℹ️  Fields not found after 2 attempts: {persistent_fields}")
+                        # Provide actionable error message
+                        if len(persistent_fields) > 3:
+                            print(f"  💡 Suggestion: {len(persistent_fields)} fields persistently missing. Possible causes:")
+                            print(f"     (1) Data in JavaScript not HTML - enable EXTRACT_JS_PRODUCT_DATA")
+                            print(f"     (2) Site uses non-standard structure - check debug output")
+                            print(f"     (3) Page is actually category/listing page - check URL patterns")
+                            print(f"     Enable DEBUG_MODE for detailed analysis")
+                    
+                    # DEBUG MODE OUTPUT (Phase 4)
+                    try:
+                        import config
+                        debug_mode = getattr(config, 'DEBUG_MODE', False)
+                        debug_output_dir = getattr(config, 'DEBUG_OUTPUT_DIR', 'debug_output/')
+                    except (ImportError, AttributeError):
+                        debug_mode = os.getenv("DEBUG_MODE", "false").lower() == "true"
+                        debug_output_dir = os.getenv("DEBUG_OUTPUT_DIR", "debug_output/")
+                    
+                    if debug_mode:
+                        import hashlib
+                        os.makedirs(debug_output_dir, exist_ok=True)
+                        page_id = hashlib.md5(str(hash(html)).encode()).hexdigest()[:8]
+                        
+                        try:
+                            import config
+                            save_html = getattr(config, 'DEBUG_SAVE_HTML', True)
+                            save_prompts = getattr(config, 'DEBUG_SAVE_PROMPTS', True)
+                            save_responses = getattr(config, 'DEBUG_SAVE_RESPONSES', True)
+                            save_filtered = getattr(config, 'DEBUG_SAVE_FILTERED_HTML', True)
+                            save_structured = getattr(config, 'DEBUG_SAVE_STRUCTURED_DATA', True)
+                            verbose_logging = getattr(config, 'DEBUG_VERBOSE_LOGGING', True)
+                        except (ImportError, AttributeError):
+                            save_html = True
+                            save_prompts = True
+                            save_responses = True
+                            save_filtered = True
+                            save_structured = True
+                            verbose_logging = True
+                        
+                        if save_html:
+                            with open(f"{debug_output_dir}/{page_id}_original.html", "w", encoding="utf-8") as f:
+                                f.write(html)
+                        
+                        if save_filtered:
+                            with open(f"{debug_output_dir}/{page_id}_filtered.html", "w", encoding="utf-8") as f:
+                                f.write(content)
+                        
+                        if save_prompts:
+                            with open(f"{debug_output_dir}/{page_id}_prompt.txt", "w", encoding="utf-8") as f:
+                                f.write(f"URL: (listing page)\n\n{prompt}")
+                        
+                        if save_responses:
+                            with open(f"{debug_output_dir}/{page_id}_response.json", "w", encoding="utf-8") as f:
+                                json.dump(validated_products, f, indent=2, ensure_ascii=False)
+                        
+                        if save_structured:
+                            with open(f"{debug_output_dir}/{page_id}_structured.json", "w", encoding="utf-8") as f:
+                                json.dump(structured_data, f, indent=2, ensure_ascii=False)
+                        
+                        if verbose_logging:
+                            print(f"\n{'='*80}")
+                            print(f"DEBUG: Processing listing page")
+                            print(f"Page ID: {page_id}")
+                            print(f"Original HTML length: {len(html):,}")
+                            print(f"Filtered content length: {len(content):,}")
+                            print(f"Structured data found: {len(structured_data)} items")
+                            print(f"Products extracted: {len(validated_products)}")
+                            if validated_products:
+                                avg_score = sum(p.get('_metadata', {}).get('completeness_score', 0) for p in validated_products) / len(validated_products)
+                                print(f"Average completeness score: {avg_score:.1%}")
+                            print(f"Debug files saved to: {debug_output_dir}/{page_id}_*")
+                            print(f"{'='*80}\n")
+                    
+                    return validated_products
+                
+                # Validation disabled or no products, return as-is
                 return products
                 
             except json.JSONDecodeError as e:
@@ -1603,7 +3326,18 @@ JSON only."""
                         return []
                     continue
                 else:
-                    print(f"Error during AI extraction: {e}")
+                    # Provide actionable error message
+                    error_msg = str(e)
+                    print(f"Error during AI extraction: {error_msg}")
+                    
+                    # Add actionable suggestions based on error type
+                    if 'timeout' in error_msg.lower():
+                        print(f"  💡 Suggestion: Content may be too large. Try reducing MAX_HTML_LENGTH_FOR_AI or enable two-pass strategy")
+                    elif 'quota' in error_msg.lower() or '429' in error_msg:
+                        print(f"  💡 Suggestion: API quota/rate limit. Reduce MAX_CONCURRENT_PRODUCTS or check API key usage")
+                    else:
+                        print(f"  💡 Suggestion: Enable DEBUG_MODE to diagnose. Check if site structure differs from expected patterns")
+                    
                     if attempt == max_retries - 1:
                         return []
                     continue
@@ -2623,94 +4357,18 @@ JSON only."""
         try:
             html = await self.scrape_page(product_url, wait_for_selector)
             
-            # Validate that this is actually a product page (not a store/contact/etc page)
+            # Validate that this is actually a product page using confidence scoring (Phase 5)
             soup_check = BeautifulSoup(html, 'html.parser')
-            is_product_page = (
-                soup_check.find(attrs={'itemtype': re.compile(r'schema\.org/Product', re.I)}) or
-                soup_check.select_one('#or17prod, [id*="product-detail"], [class*="product-detail"], [data-product]') or
-                'product' in soup_check.get_text().lower()[:500]  # Quick check in first 500 chars
-            )
+            confidence_score, confidence_reasoning = self._calculate_product_page_confidence(soup_check, product_url)
             
-            # Skip if it's clearly not a product page (business/service pages, info pages, etc.)
-            skip_indicators = [
-                '/stores', '/store', '/contact', '/help', '/faq', '/terms', '/privacy',
-                '/business-roses', '/business', '/service', '/services',
-                '/info/', '/information', '/about', '/blog'
-            ]
-            # Check URL path parts too (e.g., /business-roses/hotels should be skipped)
-            from urllib.parse import urlparse
-            parsed_url = urlparse(product_url)
-            path_parts = [p.lower() for p in parsed_url.path.strip('/').split('/') if p]
+            # Only scrape if confidence > 60, skip if < 30
+            if confidence_score < 30:
+                print(f"  ⊘ Skipping: Low confidence ({confidence_score}/100) - {confidence_reasoning}")
+                return {'url': normalized_url, 'error': f'Not a product page (confidence: {confidence_score}/100)'}
+            elif confidence_score < 60:
+                print(f"  ⚠ Low confidence ({confidence_score}/100) - {confidence_reasoning}, but continuing...")
             
-            # Skip if any path part indicates a non-product page
-            non_product_paths = ['business-roses', 'business', 'service', 'services', 'stores', 'store', 
-                                'contact', 'help', 'faq', 'about', 'blog', 'info', 'information']
-            if any(part in non_product_paths for part in path_parts):
-                print(f"  ⚠ Skipping non-product page (path indicator): {product_url}")
-                return {'url': normalized_url, 'error': 'Not a product page'}
-            
-            # Also check full URL for skip indicators
-            if any(indicator in product_url.lower() for indicator in skip_indicators):
-                print(f"  ⚠ Skipping non-product page: {product_url}")
-                return {'url': normalized_url, 'error': 'Not a product page'}
-            
-            # Final validation: require actual product data (price, SKU, product container)
-            # Use flexible selectors that work across different site structures
-            # Check for price in multiple formats
-            has_price = bool(
-                soup_check.find(attrs={'data-price'}) or
-                soup_check.find(attrs={'itemprop': re.compile(r'price', re.I)}) or
-                soup_check.select_one('#or17prod-price, .price, [class*="price"], [id*="price"], [data-price], .product-price, .woocommerce-Price-amount, .amount') or
-                re.search(r'[\$£€¥]\s*\d+', soup_check.get_text()[:2000])  # Currency symbol + number
-            )
-            
-            # Check for SKU/product code in multiple formats
-            has_sku = bool(
-                soup_check.find(attrs={'data-code'}) or
-                soup_check.find(attrs={'data-sku'}) or
-                soup_check.find(attrs={'itemprop': re.compile(r'sku', re.I)}) or
-                soup_check.select_one('[data-sku], [data-code], [class*="sku"], [id*="sku"]')
-            )
-            
-            # Check for product container in multiple formats
-            has_product_container = bool(
-                soup_check.select_one('#or17prod, [data-product], [class*="product"], [id*="product"], .product-detail, .product-single, .woocommerce-product') or
-                soup_check.find(attrs={'itemtype': re.compile(r'schema\.org/Product', re.I)})
-            )
-            
-            # Check for common product page indicators
-            has_product_indicators = bool(
-                soup_check.select_one('form[action*="cart"], form[action*="add-to-cart"], button[class*="cart"], button[class*="buy"], .add-to-cart, .buy-now') or
-                soup_check.find('input', {'type': 'submit', 'value': re.compile(r'add.*cart|buy|purchase', re.I)}) or
-                'add to cart' in soup_check.get_text().lower()[:1000] or
-                'buy now' in soup_check.get_text().lower()[:1000]
-            )
-            
-            # Additional check: Look for business/service indicators in content
-            # Only skip if it's clearly a business page AND doesn't have product data
-            if not (has_price or has_sku or has_product_container or has_product_indicators):
-                page_text_lower = soup_check.get_text().lower()[:1000]  # First 1000 chars
-                business_indicators = [
-                    'business service', 'corporate service', 'hotels and restaurants',
-                    'weekly service', 'consultation', 'bespoke service', 'gifting service'
-                ]
-                has_business_content = any(indicator in page_text_lower for indicator in business_indicators)
-                
-                if has_business_content:
-                    print(f"  ⚠ Skipping business/service page (no product data): {product_url}")
-                    return {'url': normalized_url, 'error': 'Business/service page, not a product'}
-                else:
-                    # More lenient: if URL looks like a product URL (/product/), allow it even without strict validation
-                    if '/product/' in product_url.lower() or '/products/' in product_url.lower() or '/p/' in product_url.lower():
-                        print(f"  ⚠ URL looks like product page but no strict validation passed - continuing anyway: {product_url}")
-                        # Continue - might be a valid product page with different structure
-                    else:
-                        print(f"  ⚠ Skipping: No product data (price/SKU/container) found: {product_url}")
-                        return {'url': normalized_url, 'error': 'No product data found'}
-            
-            if not is_product_page:
-                print(f"  ⚠ Warning: Page doesn't appear to be a product page, but has product data - continuing: {product_url}")
-                # Continue if it has product data even if is_product_page check failed
+            # Confidence scoring handles all validation - old code removed for clarity
             
             # Check content cache
             cache_key = f"detail_{normalized_url}"
@@ -2727,7 +4385,22 @@ JSON only."""
                 # Filter HTML for product detail page (preserves all product content)
                 filtered_html, soup = self.filter_html_for_product_detail(html, return_soup=True)
                 
-                # Extract structured data (JSON-LD, microdata) - critical for accuracy
+                # Edge Case Handling (Phase 6): Expand image galleries if enabled
+                try:
+                    import config
+                    expand_galleries = getattr(config, 'EXPAND_IMAGE_GALLERIES', False)
+                except (ImportError, AttributeError):
+                    expand_galleries = os.getenv("EXPAND_IMAGE_GALLERIES", "false").lower() == "true"
+                
+                if expand_galleries:
+                    # Look for image gallery containers and try to expand them
+                    gallery_containers = soup.select('[class*="gallery"], [id*="gallery"], [class*="carousel"], [data-gallery]')
+                    if gallery_containers:
+                        print(f"  ℹ️  Found {len(gallery_containers)} image gallery container(s) - consider enabling EXPAND_IMAGE_GALLERIES for better image extraction")
+                        # Note: Actual expansion would require browser interaction, which is complex
+                        # For now, we just detect and log
+                
+                # Extract structured data (JSON-LD, microdata, JS data) - critical for accuracy
                 structured_data = self._extract_structured_data(soup)
                 
                 # For product detail pages, use HTML instead of text to preserve ALL data attributes
@@ -2823,15 +4496,6 @@ JSON only."""
                     print("⚠ Warning: No HTML available for fallback, using empty content")
                     content = "No content available"
             
-            # Use compact schema to save tokens
-            compact_schema = self._compact_schema(detail_schema)
-            
-            # Build optimized prompt with structured data - compact format
-            structured_data_str = ""
-            if structured_data:
-                # Use compact JSON (no spaces, minimal formatting)
-                structured_data_str = f"\nStructured:{json.dumps(structured_data, separators=(',', ':'), ensure_ascii=False)}\n"
-            
             # Store original content and settings for fallback (before prompt generation)
             original_content = content
             original_use_html = use_html_for_details
@@ -2839,8 +4503,40 @@ JSON only."""
             # Determine content type for prompt
             content_type_hint = "HTML" if len(content) > 1000 and '<' in content[:100] else "text"
             
+            # Build standardized prompt using prompt engineering template
+            site_hints_str = ""
+            if hasattr(self, 'site_hints') and self.site_hints:
+                site_hints_str = self._format_site_hints(self.site_hints)
+            
+            # Build field-specific hints for detail pages
+            field_hints_detail = """- Product name: Check data-name attribute, h1/h2 tags, meta name="name"
+- SKU: Check data-code, data-sku attributes, meta tags, URL parameters
+- Price: Check data-price, data-size-price, .price classes, schema.org offers.price
+- Currency: Check data-cur attribute, currency symbols in price text
+- Images: Check data-product-image, data-image, srcset, img src attributes, og:image meta
+- Variants: Check data-colour, data-size attributes, <select> dropdowns, button groups
+- Description: Check meta description, itemprop='description', .description classes, ABOUT tabs
+- Stock: Check data-stock attribute, availability schema.org, "in stock" text patterns
+- Reviews: Check schema.org AggregateRating, .review-count classes, star ratings"""
+            
+            prompt = self._build_standardized_prompt(
+                schema=detail_schema,
+                content=content,
+                content_type=content_type_hint,
+                structured_data=structured_data,
+                site_hints=site_hints_str,
+                is_listing=False,
+                field_hints=field_hints_detail
+            )
+            
+            # Legacy prompt format kept for reference (will be removed after testing)
+            compact_schema = self._compact_schema(detail_schema)
+            structured_data_str = ""
+            if structured_data:
+                structured_data_str = f"\nStructured:{json.dumps(structured_data, separators=(',', ':'), ensure_ascii=False)}\n"
+            
             # More concise prompt to save tokens - emphasize using structured data
-            prompt = f"""Extract product. JSON only.
+            prompt_legacy = f"""Extract product. JSON only.
 
 Fields:{compact_schema}
 {structured_data_str}Rules:
@@ -2948,6 +4644,189 @@ JSON only."""
                             raise  # Re-raise if it's a different error
                     
                     product_detail['url'] = normalized_url  # Use normalized URL
+                    
+                    # VALIDATION & RETRY LOGIC (Phase 1)
+                    try:
+                        import config
+                        enable_validation = getattr(config, 'ENABLE_VALIDATION', True)
+                        min_completeness = getattr(config, 'MIN_COMPLETENESS_SCORE', 0.5)
+                        max_extraction_retries = getattr(config, 'MAX_EXTRACTION_RETRIES', 2)
+                        retry_backoff = getattr(config, 'RETRY_BACKOFF_SECONDS', [2, 5])
+                    except (ImportError, AttributeError):
+                        enable_validation = os.getenv("ENABLE_VALIDATION", "true").lower() == "true"
+                        min_completeness = float(os.getenv("MIN_COMPLETENESS_SCORE", "0.5"))
+                        max_extraction_retries = int(os.getenv("MAX_EXTRACTION_RETRIES", "2"))
+                        retry_backoff = [2, 5]
+                    
+                    if enable_validation:
+                        # Auto-fix type mismatches before validation
+                        product_detail = self._coerce_schema_types(product_detail, detail_schema)
+                        
+                        # Schema validation first
+                        schema_valid, schema_errors = self._validate_against_schema(product_detail, detail_schema)
+                        nested_issues = self._validate_nested_structure(product_detail, detail_schema)
+                        all_schema_errors = schema_errors + nested_issues
+                        
+                        # Calculate completeness
+                        completeness_score, missing_required, missing_optional = self._calculate_completeness_score(product_detail, detail_schema)
+                        
+                        # Track failed fields for this URL
+                        if normalized_url not in self._retry_field_tracker:
+                            self._retry_field_tracker[normalized_url] = set()
+                        
+                        # Filter out fields that failed 2x already (persistent failures)
+                        # Filter persistent failures by what's actually STILL missing in final response
+                        tracked_failures = self._retry_field_tracker.get(normalized_url, set())
+                        persistent_failures = []
+                        for field in tracked_failures:
+                            # Check if field is STILL null/empty in final response
+                            value = self._get_nested_field(product_detail, field)
+                            # Only mark as persistent if truly missing (not empty dict/array for optional fields)
+                            is_missing = (
+                                value is None or
+                                (isinstance(value, str) and value.strip() == '') or
+                                (isinstance(value, dict) and len(value) == 0 and field not in ['additional_info']) or  # Empty dict for additional_info is valid
+                                (isinstance(value, list) and len(value) == 0 and 'colors' not in field and 'sizes' not in field)  # Empty arrays for variants are valid
+                            )
+                            if is_missing:
+                                persistent_failures.append(field)
+                        
+                        missing_required_filtered = [f for f in missing_required if f not in persistent_failures]
+                        missing_optional_filtered = [f for f in missing_optional if f not in persistent_failures]
+                        
+                        # Don't adjust completeness score - use the one from _calculate_completeness_score()
+                        # The score already accounts for what's populated vs missing
+                        # Persistent failures filtering only affects which fields we retry for
+                        
+                        # Determine if retry is needed
+                        needs_retry = False
+                        retry_reason = ""
+                        
+                        if all_schema_errors:
+                            needs_retry = True
+                            retry_reason = f"Schema structure errors: {', '.join(all_schema_errors[:3])}"
+                        elif completeness_score < min_completeness:
+                            needs_retry = True
+                            retry_reason = f"Low completeness ({completeness_score:.1%} < {min_completeness:.1%})"
+                        
+                        # Retry logic
+                        if needs_retry and attempt < max_retries - 1:
+                            # Check if we've already retried this page enough times
+                            validation_retry_count = getattr(self, '_validation_retry_count', {}).get(normalized_url, 0)
+                            if validation_retry_count >= max_extraction_retries:
+                                # Max validation retries reached, accept what we have
+                                print(f"  ⚠ Max validation retries reached, accepting current result")
+                            else:
+                                # Generate enhanced retry prompt
+                                html_preview = content[:2000] if len(content) > 2000 else content
+                                enhanced_prompt = self._generate_enhanced_retry_prompt(
+                                    prompt,
+                                    missing_required_filtered + missing_optional_filtered,
+                                    detail_schema,
+                                    html_preview,
+                                    all_schema_errors
+                                )
+                                
+                                # Update prompt for retry
+                                prompt = enhanced_prompt
+                                
+                                # Mark failed fields for tracking
+                                for field in missing_required_filtered + missing_optional_filtered:
+                                    if field in persistent_failures:
+                                        # Already failed once, mark as persistent
+                                        print(f"  ⚠ Field '{field}' failed 2x, assuming not on page")
+                                    else:
+                                        self._retry_field_tracker[normalized_url].add(field)
+                                
+                                # Track validation retry count
+                                if not hasattr(self, '_validation_retry_count'):
+                                    self._validation_retry_count = {}
+                                self._validation_retry_count[normalized_url] = validation_retry_count + 1
+                                
+                                # Use backoff from config
+                                backoff_time = retry_backoff[min(validation_retry_count, len(retry_backoff) - 1)]
+                                print(f"  ⚠ {retry_reason}. Retrying extraction after {backoff_time}s...")
+                                await asyncio.sleep(backoff_time)
+                                
+                                # Continue to retry (don't break)
+                                continue
+                        
+                        # Add metadata to product
+                        product_detail['_metadata'] = {
+                            'extraction_quality': 'high' if completeness_score > 0.7 else 'medium' if completeness_score > 0.5 else 'low',
+                            'completeness_score': round(completeness_score, 3),
+                            'missing_fields': {
+                                'required': missing_required_filtered,
+                                'optional': missing_optional_filtered,
+                                'persistent': list(persistent_failures)
+                            },
+                            'retry_count': attempt + 1,
+                            'validation_retry_count': getattr(self, '_validation_retry_count', {}).get(normalized_url, 0),
+                            'model_used': self.model_name,
+                            'schema_valid': schema_valid,
+                            'schema_errors': all_schema_errors
+                        }
+                        
+                        # Log persistent failures if any
+                        if persistent_failures:
+                            print(f"  ℹ️  Fields not found after 2 attempts: {list(persistent_failures)}")
+                        
+                        # If completeness is very low, save to failed products with actionable error message
+                        if completeness_score < 0.5:
+                            missing_count = len(missing_required_filtered) + len(missing_optional_filtered)
+                            try:
+                                import config
+                                failed_file = getattr(config, 'FAILED_PRODUCTS_FILE', 'failed_products.json')
+                                failed_products = []
+                                if os.path.exists(failed_file):
+                                    with open(failed_file, 'r', encoding='utf-8') as f:
+                                        failed_products = json.load(f)
+                                
+                                # Build actionable failure reason
+                                failure_reasons = []
+                                if missing_required_filtered:
+                                    failure_reasons.append(f"Missing {len(missing_required_filtered)} required fields: {', '.join(missing_required_filtered[:5])}")
+                                if all_schema_errors:
+                                    failure_reasons.append(f"Schema structure errors: {len(all_schema_errors)}")
+                                
+                                possible_causes = []
+                                if 'price' in str(missing_required_filtered).lower():
+                                    possible_causes.append("(1) Price data in JavaScript not HTML - enable EXTRACT_JS_PRODUCT_DATA")
+                                if 'variant' in str(missing_required_filtered).lower() or 'color' in str(missing_required_filtered).lower():
+                                    possible_causes.append("(2) Variants use non-standard structure - check site structure analysis")
+                                if 'image' in str(missing_required_filtered).lower():
+                                    possible_causes.append("(3) Images loaded via lazy loading/AJAX - check image gallery handling")
+                                if not possible_causes:
+                                    possible_causes.append("(1) Data in JavaScript not HTML, (2) Site uses non-standard structure, (3) Product page is actually category page")
+                                
+                                failed_products.append({
+                                    'url': normalized_url,
+                                    'completeness_score': completeness_score,
+                                    'missing_fields': {
+                                        'required': missing_required_filtered,
+                                        'optional': missing_optional_filtered,
+                                        'persistent': list(persistent_failures)
+                                    },
+                                    'schema_errors': all_schema_errors,
+                                    'failure_reason': ' | '.join(failure_reasons),
+                                    'possible_causes': possible_causes,
+                                    'suggestion': f"Enable DEBUG_MODE and check {failed_file} for details",
+                                    'extracted_data': product_detail
+                                })
+                                
+                                with open(failed_file, 'w', encoding='utf-8') as f:
+                                    json.dump(failed_products, f, indent=2, ensure_ascii=False)
+                                
+                                print(f"  ⚠ Low completeness ({completeness_score:.1%}, {missing_count} fields missing)")
+                                print(f"     Failure: {failure_reasons[0] if failure_reasons else 'Low field population'}")
+                                print(f"     Possible causes: {possible_causes[0] if possible_causes else 'Unknown'}")
+                                print(f"     Saved to {failed_file} for manual review. Enable DEBUG_MODE for details.")
+                            except Exception as save_error:
+                                print(f"  ⚠ Could not save failed product: {save_error}")
+                                print(f"     Extraction failed: {missing_count} fields null after {getattr(self, '_validation_retry_count', {}).get(normalized_url, 0)} retries.")
+                                print(f"     Missing: {', '.join((missing_required_filtered + missing_optional_filtered)[:5])}")
+                                print(f"     Enable DEBUG_MODE for detailed analysis.")
+                    
                     break  # Success, exit retry loop
                     
                 except Exception as e:
@@ -3058,12 +4937,113 @@ JSON only."""
                         # Last attempt failed
                         raise
 
-            # If we exhausted retries without success, fail cleanly (avoid UnboundLocalError later)
+            # If we exhausted retries without success, fail cleanly with actionable error message
             if not isinstance(product_detail, dict):
-                raise ValueError(f"Failed to extract product detail after {max_retries} attempts. Last error: {last_error}")
+                error_msg = f"Failed to extract product detail after {max_retries} attempts"
+                if last_error:
+                    error_msg += f". Last error: {last_error}"
+                
+                # Add actionable suggestions
+                suggestions = []
+                if 'timeout' in str(last_error).lower():
+                    suggestions.append("(1) Page too large - reduce DETAIL_HTML_MAX_LENGTH or enable two-pass strategy")
+                    suggestions.append("(2) Slow site - increase PAGE_LOAD_TIMEOUT")
+                elif 'quota' in str(last_error).lower() or '429' in str(last_error):
+                    suggestions.append("(1) API quota exceeded - check GEMINI_API_KEY usage")
+                    suggestions.append("(2) Rate limited - reduce MAX_CONCURRENT_PRODUCTS")
+                else:
+                    suggestions.append("(1) Enable DEBUG_MODE to see what HTML was sent to AI")
+                    suggestions.append("(2) Check if site uses JavaScript-rendered content - enable EXTRACT_JS_PRODUCT_DATA")
+                    suggestions.append("(3) Verify URL is actually a product page - check confidence score")
+                
+                if suggestions:
+                    error_msg += f"\nPossible solutions: {'; '.join(suggestions[:3])}"
+                
+                raise ValueError(error_msg)
             
             # Cache the result
             self.scraped_products[normalized_url] = product_detail
+            
+            # DEBUG MODE OUTPUT (Phase 4)
+            try:
+                import config
+                debug_mode = getattr(config, 'DEBUG_MODE', False)
+                debug_output_dir = getattr(config, 'DEBUG_OUTPUT_DIR', 'debug_output/')
+            except (ImportError, AttributeError):
+                debug_mode = os.getenv("DEBUG_MODE", "false").lower() == "true"
+                debug_output_dir = os.getenv("DEBUG_OUTPUT_DIR", "debug_output/")
+            
+            if debug_mode:
+                import hashlib
+                os.makedirs(debug_output_dir, exist_ok=True)
+                page_id = hashlib.md5(normalized_url.encode()).hexdigest()[:8]
+                
+                try:
+                    import config
+                    save_html = getattr(config, 'DEBUG_SAVE_HTML', True)
+                    save_prompts = getattr(config, 'DEBUG_SAVE_PROMPTS', True)
+                    save_responses = getattr(config, 'DEBUG_SAVE_RESPONSES', True)
+                    save_filtered = getattr(config, 'DEBUG_SAVE_FILTERED_HTML', True)
+                    save_structured = getattr(config, 'DEBUG_SAVE_STRUCTURED_DATA', True)
+                    verbose_logging = getattr(config, 'DEBUG_VERBOSE_LOGGING', True)
+                except (ImportError, AttributeError):
+                    save_html = True
+                    save_prompts = True
+                    save_responses = True
+                    save_filtered = True
+                    save_structured = True
+                    verbose_logging = True
+                
+                # Get cached content for debug output
+                cache_key = f"detail_{normalized_url}"
+                filtered_html_debug = ""
+                structured_data_debug = {}
+                if cache_key in self._filtered_content_cache:
+                    _, structured_data_debug = self._filtered_content_cache[cache_key]
+                if hasattr(self, '_filtered_html_cache') and cache_key in self._filtered_html_cache:
+                    filtered_html_debug = self._filtered_html_cache[cache_key]
+                
+                if save_html and 'html' in locals():
+                    with open(f"{debug_output_dir}/{page_id}_original.html", "w", encoding="utf-8") as f:
+                        f.write(html)
+                
+                if save_filtered and filtered_html_debug:
+                    with open(f"{debug_output_dir}/{page_id}_filtered.html", "w", encoding="utf-8") as f:
+                        f.write(filtered_html_debug)
+                
+                if save_prompts and 'prompt' in locals():
+                    with open(f"{debug_output_dir}/{page_id}_prompt.txt", "w", encoding="utf-8") as f:
+                        f.write(f"URL: {normalized_url}\n\n{prompt}")
+                
+                if save_responses:
+                    with open(f"{debug_output_dir}/{page_id}_response.json", "w", encoding="utf-8") as f:
+                        json.dump(product_detail, f, indent=2, ensure_ascii=False)
+                
+                if save_structured and structured_data_debug:
+                    with open(f"{debug_output_dir}/{page_id}_structured.json", "w", encoding="utf-8") as f:
+                        json.dump(structured_data_debug, f, indent=2, ensure_ascii=False)
+                
+                if verbose_logging:
+                    completeness = product_detail.get('_metadata', {}).get('completeness_score', 0)
+                    missing_fields = product_detail.get('_metadata', {}).get('missing_fields', {})
+                    print(f"\n{'='*80}")
+                    print(f"DEBUG: Processing {normalized_url}")
+                    print(f"Page ID: {page_id}")
+                    if 'html' in locals():
+                        print(f"Original HTML length: {len(html):,}")
+                    if filtered_html_debug:
+                        print(f"Filtered HTML length: {len(filtered_html_debug):,}")
+                    print(f"Structured data found: {len(structured_data_debug)} items")
+                    print(f"Completeness score: {completeness:.1%}")
+                    if missing_fields:
+                        req = missing_fields.get('required', [])
+                        opt = missing_fields.get('optional', [])
+                        if req or opt:
+                            print(f"Missing fields: {len(req)} required, {len(opt)} optional")
+                            if req:
+                                print(f"  Required: {', '.join(req[:5])}{'...' if len(req) > 5 else ''}")
+                    print(f"Debug files saved to: {debug_output_dir}/{page_id}_*")
+                    print(f"{'='*80}\n")
             
             return product_detail
             
@@ -3145,6 +5125,26 @@ JSON only."""
             print(f"✓ Removed {len(product_urls) - len(unique_urls)} duplicate URLs")
         product_urls = unique_urls
         
+        # Site Structure Analysis (Phase 3) - analyze 3 sample products
+        try:
+            import config
+            analyze_enabled = getattr(config, 'ANALYZE_SITE_STRUCTURE', True)
+        except (ImportError, AttributeError):
+            analyze_enabled = os.getenv("ANALYZE_SITE_STRUCTURE", "true").lower() == "true"
+        
+        if analyze_enabled and len(product_urls) >= 1:
+            # Select 3 sample URLs: first, middle, last
+            sample_indices = [0]
+            if len(product_urls) > 1:
+                sample_indices.append(len(product_urls) // 2)
+            if len(product_urls) > 2:
+                sample_indices.append(len(product_urls) - 1)
+            
+            sample_urls = [product_urls[i] for i in sample_indices if i < len(product_urls)]
+            self.site_hints = await self.analyze_site_structure(sample_urls)
+            if self.site_hints:
+                print(f"✓ Site structure analysis complete - hints will be used in extraction prompts")
+        
         # Step 2: Scrape product detail pages (with concurrency control)
         print(f"\n📦 Scraping {len(product_urls)} unique product detail pages...")
         all_products = []
@@ -3211,7 +5211,574 @@ JSON only."""
                 await asyncio.sleep(1)  # Reduced delay for efficiency
         
         print(f"\n✓ Completed scraping {len(all_products)} unique products with details")
+        
+        # Generate debug report if debug mode enabled
+        try:
+            import config
+            debug_mode = getattr(config, 'DEBUG_MODE', False)
+        except (ImportError, AttributeError):
+            debug_mode = os.getenv("DEBUG_MODE", "false").lower() == "true"
+        
+        if debug_mode:
+            self.generate_debug_report(all_products)
+        
         return all_products
+    
+    async def analyze_site_structure(self, sample_urls: List[str]) -> dict:
+        """
+        Analyze sample product pages to detect site-specific patterns.
+        Uses multi-sample analysis (3 products) and merges hints by taking most common patterns.
+        
+        Args:
+            sample_urls: List of sample product URLs to analyze (should be 3: first, middle, last)
+            
+        Returns:
+            Dictionary of hints to inject into AI prompts
+        """
+        if not sample_urls:
+            return {}
+        
+        # Check cache first
+        from urllib.parse import urlparse
+        domain = urlparse(sample_urls[0]).netloc if sample_urls else ""
+        
+        try:
+            import config
+            cache_file = getattr(config, 'SITE_HINTS_CACHE_FILE', 'site_hints_cache.json')
+            analyze_enabled = getattr(config, 'ANALYZE_SITE_STRUCTURE', True)
+        except (ImportError, AttributeError):
+            cache_file = os.getenv("SITE_HINTS_CACHE_FILE", "site_hints_cache.json")
+            analyze_enabled = os.getenv("ANALYZE_SITE_STRUCTURE", "true").lower() == "true"
+        
+        if not analyze_enabled:
+            return {}
+        
+        # Load cache
+        cache = {}
+        if os.path.exists(cache_file):
+            try:
+                with open(cache_file, 'r', encoding='utf-8') as f:
+                    cache = json.load(f)
+                    if domain in cache:
+                        print(f"✓ Using cached site hints for {domain}")
+                        return cache[domain]
+            except Exception as e:
+                print(f"⚠ Could not load site hints cache: {e}")
+        
+        print(f"🔍 Analyzing site structure from {len(sample_urls)} sample product(s)...")
+        
+        all_hints = []
+        
+        # Analyze each sample URL
+        for url in sample_urls[:3]:  # Max 3 samples
+            try:
+                html = await self.scrape_page(url)
+                soup = BeautifulSoup(html, 'html.parser')
+                
+                hints = {
+                    'has_schema_org': bool(soup.find(attrs={'itemtype': re.compile(r'schema\.org/Product', re.I)})),
+                    'price_pattern': [],
+                    'variant_method': None,
+                    'image_strategy': [],
+                    'sku_location': [],
+                    'stock_indicators': [],
+                    'description_location': [],
+                    'review_patterns': [],
+                    'spec_table_format': None,
+                    'currency': None,
+                }
+                
+                # Detect price patterns
+                if soup.find(attrs={'data-price': True}):
+                    hints['price_pattern'].append("data-price attribute")
+                if soup.find(class_=re.compile(r'\bprice\b', re.I)):
+                    hints['price_pattern'].append("class containing 'price'")
+                if soup.find('meta', attrs={'property': 'product:price:amount'}):
+                    hints['price_pattern'].append("OpenGraph meta tag")
+                # Check JSON-LD for price
+                json_ld_scripts = soup.find_all('script', type='application/ld+json')
+                for script in json_ld_scripts:
+                    try:
+                        data = json.loads(script.string)
+                        if isinstance(data, dict) and ('price' in data or 'offers' in data):
+                            hints['price_pattern'].append("JSON-LD structured data")
+                            break
+                    except:
+                        pass
+                
+                # Detect variant method
+                if soup.find('select', attrs={'name': re.compile(r'variant|size|color', re.I)}):
+                    hints['variant_method'] = "select dropdowns"
+                elif soup.find_all(attrs={'data-variant': True}) or soup.find_all(attrs={'data-colour': True}):
+                    hints['variant_method'] = "data-variant/data-colour attributes"
+                elif soup.find_all(class_=re.compile(r'variant.*button|option.*button', re.I)):
+                    hints['variant_method'] = "button groups"
+                
+                # Detect image strategy
+                if soup.find_all(attrs={'srcset': True}):
+                    hints['image_strategy'].append("srcset attribute")
+                if soup.find_all(attrs={'data-src': True}):
+                    hints['image_strategy'].append("data-src lazy loading")
+                if soup.find_all(attrs={'data-image': True}):
+                    hints['image_strategy'].append("data-image attribute")
+                gallery_containers = soup.select('[class*="gallery"], [id*="gallery"], [class*="carousel"]')
+                if gallery_containers:
+                    hints['image_strategy'].append("image gallery container")
+                
+                # Detect SKU location
+                if soup.find(attrs={'data-sku': True}):
+                    hints['sku_location'].append("data-sku attribute")
+                if soup.find(attrs={'data-product-id': True}):
+                    hints['sku_location'].append("data-product-id attribute")
+                if soup.find(attrs={'data-code': True}):
+                    hints['sku_location'].append("data-code attribute")
+                if soup.find('meta', attrs={'property': 'product:retailer_item_id'}):
+                    hints['sku_location'].append("meta tag")
+                
+                # Detect stock indicators
+                if soup.find(attrs={'data-stock': True}):
+                    hints['stock_indicators'].append("data-stock attribute")
+                if soup.find(attrs={'itemprop': 'availability'}):
+                    hints['stock_indicators'].append("schema.org availability")
+                stock_text = soup.get_text()
+                if re.search(r'in\s+stock|out\s+of\s+stock|available|unavailable', stock_text, re.I):
+                    hints['stock_indicators'].append("text patterns")
+                
+                # Detect description location
+                if soup.find('meta', attrs={'name': 'description'}):
+                    hints['description_location'].append("meta description tag")
+                if soup.find(attrs={'itemprop': 'description'}):
+                    hints['description_location'].append("itemprop='description'")
+                desc_divs = soup.select('[class*="description"], [id*="description"]')
+                if desc_divs:
+                    hints['description_location'].append("description div classes")
+                
+                # Detect review patterns
+                if soup.find(attrs={'itemtype': re.compile(r'schema\.org/AggregateRating', re.I)}):
+                    hints['review_patterns'].append("schema.org AggregateRating")
+                review_containers = soup.select('[class*="review"], [id*="review"]')
+                if review_containers:
+                    hints['review_patterns'].append("review container classes")
+                
+                # Detect spec table format
+                if soup.find('table'):
+                    hints['spec_table_format'] = "HTML tables"
+                elif soup.find_all('dl'):
+                    hints['spec_table_format'] = "definition lists"
+                else:
+                    hints['spec_table_format'] = "div-based"
+                
+                # Detect currency
+                price_text = soup.get_text()
+                if '£' in price_text or 'GBP' in price_text:
+                    hints['currency'] = "GBP"
+                elif '$' in price_text or 'USD' in price_text:
+                    hints['currency'] = "USD"
+                elif '€' in price_text or 'EUR' in price_text:
+                    hints['currency'] = "EUR"
+                
+                all_hints.append(hints)
+                
+            except Exception as e:
+                print(f"  ⚠ Error analyzing {url}: {e}")
+                continue
+        
+        if not all_hints:
+            return {}
+        
+        # Merge hints by taking most common patterns
+        merged_hints = {
+            'has_schema_org': sum(h.get('has_schema_org', False) for h in all_hints) >= len(all_hints) / 2,
+            'price_pattern': [],
+            'variant_method': None,
+            'image_strategy': [],
+            'sku_location': [],
+            'stock_indicators': [],
+            'description_location': [],
+            'review_patterns': [],
+            'spec_table_format': None,
+            'currency': None,
+            'confidence': 'high'
+        }
+        
+        # Count occurrences of each pattern
+        price_patterns_count = {}
+        variant_methods_count = {}
+        image_strategies_count = {}
+        sku_locations_count = {}
+        stock_indicators_count = {}
+        description_locations_count = {}
+        review_patterns_count = {}
+        spec_formats_count = {}
+        currencies_count = {}
+        
+        for hints in all_hints:
+            for pattern in hints.get('price_pattern', []):
+                price_patterns_count[pattern] = price_patterns_count.get(pattern, 0) + 1
+            if hints.get('variant_method'):
+                variant_methods_count[hints['variant_method']] = variant_methods_count.get(hints['variant_method'], 0) + 1
+            for strategy in hints.get('image_strategy', []):
+                image_strategies_count[strategy] = image_strategies_count.get(strategy, 0) + 1
+            for location in hints.get('sku_location', []):
+                sku_locations_count[location] = sku_locations_count.get(location, 0) + 1
+            for indicator in hints.get('stock_indicators', []):
+                stock_indicators_count[indicator] = stock_indicators_count.get(indicator, 0) + 1
+            for location in hints.get('description_location', []):
+                description_locations_count[location] = description_locations_count.get(location, 0) + 1
+            for pattern in hints.get('review_patterns', []):
+                review_patterns_count[pattern] = review_patterns_count.get(pattern, 0) + 1
+            if hints.get('spec_table_format'):
+                spec_formats_count[hints['spec_table_format']] = spec_formats_count.get(hints['spec_table_format'], 0) + 1
+            if hints.get('currency'):
+                currencies_count[hints['currency']] = currencies_count.get(hints['currency'], 0) + 1
+        
+        # Take most common patterns (appears in at least 50% of samples)
+        threshold = len(all_hints) / 2
+        merged_hints['price_pattern'] = [p for p, count in price_patterns_count.items() if count >= threshold]
+        merged_hints['variant_method'] = max(variant_methods_count.items(), key=lambda x: x[1])[0] if variant_methods_count else None
+        merged_hints['image_strategy'] = [s for s, count in image_strategies_count.items() if count >= threshold]
+        merged_hints['sku_location'] = [l for l, count in sku_locations_count.items() if count >= threshold]
+        merged_hints['stock_indicators'] = [i for i, count in stock_indicators_count.items() if count >= threshold]
+        merged_hints['description_location'] = [l for l, count in description_locations_count.items() if count >= threshold]
+        merged_hints['review_patterns'] = [p for p, count in review_patterns_count.items() if count >= threshold]
+        merged_hints['spec_table_format'] = max(spec_formats_count.items(), key=lambda x: x[1])[0] if spec_formats_count else None
+        merged_hints['currency'] = max(currencies_count.items(), key=lambda x: x[1])[0] if currencies_count else None
+        
+        # Check confidence - if patterns conflict significantly, mark as low confidence
+        conflicting_patterns = 0
+        if len(set(h.get('has_schema_org', False) for h in all_hints)) > 1:
+            conflicting_patterns += 1
+        if len(set(h.get('variant_method') for h in all_hints if h.get('variant_method'))) > 1:
+            conflicting_patterns += 1
+        
+        if conflicting_patterns > 0:
+            merged_hints['confidence'] = 'low'
+            print(f"  ⚠ Site patterns conflict - using generic hints (confidence: low)")
+        else:
+            print(f"  ✓ Site structure analyzed (confidence: {merged_hints['confidence']})")
+        
+        # Save to cache
+        cache[domain] = merged_hints
+        try:
+            with open(cache_file, 'w', encoding='utf-8') as f:
+                json.dump(cache, f, indent=2, ensure_ascii=False)
+        except Exception as e:
+            print(f"  ⚠ Could not save site hints cache: {e}")
+        
+        return merged_hints
+    
+    def generate_debug_report(self, products: List[Dict], output_file: str = None) -> str:
+        """
+        Generate comprehensive HTML debug report showing extraction success rates and issues.
+        
+        Args:
+            products: List of scraped products with _metadata
+            output_file: Optional path for report file (defaults to debug_output/summary.html)
+            
+        Returns:
+            Path to generated report file
+        """
+        try:
+            import config
+            debug_output_dir = getattr(config, 'DEBUG_OUTPUT_DIR', 'debug_output/')
+        except (ImportError, AttributeError):
+            debug_output_dir = os.getenv("DEBUG_OUTPUT_DIR", "debug_output/")
+        
+        if output_file is None:
+            output_file = os.path.join(debug_output_dir, "summary.html")
+        
+        os.makedirs(debug_output_dir, exist_ok=True)
+        
+        # Collect statistics
+        total_products = len(products)
+        if total_products == 0:
+            html_content = """
+            <!DOCTYPE html>
+            <html>
+            <head><title>Debug Report - No Products</title></head>
+            <body><h1>No products scraped</h1></body>
+            </html>
+            """
+            with open(output_file, 'w', encoding='utf-8') as f:
+                f.write(html_content)
+            return output_file
+        
+        # Calculate statistics
+        completeness_scores = []
+        field_success = {}  # field_name -> (success_count, total_count)
+        missing_fields_count = {}  # field_name -> count
+        quality_distribution = {'high': 0, 'medium': 0, 'low': 0}
+        retry_counts = []
+        models_used = {}
+        
+        for product in products:
+            metadata = product.get('_metadata', {})
+            completeness = metadata.get('completeness_score', 0)
+            completeness_scores.append(completeness)
+            
+            quality = metadata.get('extraction_quality', 'unknown')
+            if quality in quality_distribution:
+                quality_distribution[quality] += 1
+            
+            retry_count = metadata.get('retry_count', 0)
+            retry_counts.append(retry_count)
+            
+            model = metadata.get('model_used', 'unknown')
+            models_used[model] = models_used.get(model, 0) + 1
+            
+            missing_fields = metadata.get('missing_fields', {})
+            required_missing = missing_fields.get('required', [])
+            optional_missing = missing_fields.get('optional', [])
+            
+            # Track field success rates
+            all_fields = set(product.keys()) - {'_metadata', 'url'}
+            for field in all_fields:
+                if field not in field_success:
+                    field_success[field] = [0, 0]
+                field_success[field][1] += 1
+                if product.get(field) is not None and product.get(field) != "" and product.get(field) != []:
+                    field_success[field][0] += 1
+            
+            # Track missing fields
+            for field in required_missing + optional_missing:
+                missing_fields_count[field] = missing_fields_count.get(field, 0) + 1
+        
+        avg_completeness = sum(completeness_scores) / len(completeness_scores) if completeness_scores else 0
+        avg_retries = sum(retry_counts) / len(retry_counts) if retry_counts else 0
+        
+        # Build HTML report
+        html_parts = []
+        html_parts.append("""<!DOCTYPE html>
+<html>
+<head>
+    <title>Scraper Debug Report</title>
+    <style>
+        body { font-family: Arial, sans-serif; margin: 20px; background: #f5f5f5; }
+        .container { max-width: 1200px; margin: 0 auto; background: white; padding: 20px; border-radius: 8px; box-shadow: 0 2px 4px rgba(0,0,0,0.1); }
+        h1 { color: #333; border-bottom: 3px solid #4CAF50; padding-bottom: 10px; }
+        h2 { color: #555; margin-top: 30px; border-bottom: 2px solid #ddd; padding-bottom: 5px; }
+        .stats { display: grid; grid-template-columns: repeat(auto-fit, minmax(200px, 1fr)); gap: 15px; margin: 20px 0; }
+        .stat-card { background: #f9f9f9; padding: 15px; border-radius: 5px; border-left: 4px solid #4CAF50; }
+        .stat-value { font-size: 2em; font-weight: bold; color: #4CAF50; }
+        .stat-label { color: #666; font-size: 0.9em; }
+        table { width: 100%; border-collapse: collapse; margin: 20px 0; }
+        th, td { padding: 12px; text-align: left; border-bottom: 1px solid #ddd; }
+        th { background: #4CAF50; color: white; }
+        tr:hover { background: #f5f5f5; }
+        .success { color: #4CAF50; font-weight: bold; }
+        .warning { color: #ff9800; font-weight: bold; }
+        .error { color: #f44336; font-weight: bold; }
+        .progress-bar { background: #e0e0e0; height: 20px; border-radius: 10px; overflow: hidden; }
+        .progress-fill { height: 100%; background: #4CAF50; transition: width 0.3s; }
+        a { color: #4CAF50; text-decoration: none; }
+        a:hover { text-decoration: underline; }
+        .product-row { cursor: pointer; }
+        .product-details { display: none; padding: 10px; background: #f9f9f9; margin-top: 5px; }
+    </style>
+</head>
+<body>
+    <div class="container">
+        <h1>🔍 Scraper Debug Report</h1>
+        <p>Generated: """ + str(asyncio.get_event_loop().time() if hasattr(asyncio, 'get_event_loop') else 'N/A') + """</p>
+        
+        <h2>📊 Summary Statistics</h2>
+        <div class="stats">
+            <div class="stat-card">
+                <div class="stat-value">""" + str(total_products) + """</div>
+                <div class="stat-label">Total Products</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value">""" + f"{avg_completeness:.1%}" + """</div>
+                <div class="stat-label">Avg Completeness</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value">""" + f"{avg_retries:.1f}" + """</div>
+                <div class="stat-label">Avg Retries</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value">""" + str(quality_distribution['high']) + """</div>
+                <div class="stat-label">High Quality</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value">""" + str(quality_distribution['medium']) + """</div>
+                <div class="stat-label">Medium Quality</div>
+            </div>
+            <div class="stat-card">
+                <div class="stat-value">""" + str(quality_distribution['low']) + """</div>
+                <div class="stat-label">Low Quality</div>
+            </div>
+        </div>
+        
+        <h2>📈 Field Success Rates</h2>
+        <table>
+            <tr><th>Field</th><th>Success Rate</th><th>Success Count</th><th>Total</th></tr>""")
+        
+        # Sort fields by success rate
+        field_stats = []
+        for field, (success, total) in field_success.items():
+            rate = success / total if total > 0 else 0
+            field_stats.append((field, rate, success, total))
+        field_stats.sort(key=lambda x: x[1])  # Sort by success rate (lowest first)
+        
+        for field, rate, success, total in field_stats:
+            rate_class = "success" if rate > 0.8 else "warning" if rate > 0.5 else "error"
+            html_parts.append(f"""
+            <tr>
+                <td><strong>{field}</strong></td>
+                <td class="{rate_class}">{rate:.1%}</td>
+                <td>{success}</td>
+                <td>{total}</td>
+            </tr>""")
+        
+        html_parts.append("""
+        </table>
+        
+        <h2>❌ Most Commonly Missing Fields</h2>
+        <table>
+            <tr><th>Field</th><th>Missing Count</th><th>% of Products</th></tr>""")
+        
+        # Sort by missing count
+        missing_sorted = sorted(missing_fields_count.items(), key=lambda x: x[1], reverse=True)[:20]
+        for field, count in missing_sorted:
+            pct = (count / total_products) * 100
+            html_parts.append(f"""
+            <tr>
+                <td><strong>{field}</strong></td>
+                <td>{count}</td>
+                <td>{pct:.1f}%</td>
+            </tr>""")
+        
+        html_parts.append(f"""
+        </table>
+        
+        <h2>🤖 Models Used</h2>
+        <table>
+            <tr><th>Model</th><th>Usage Count</th><th>% of Products</th></tr>""")
+        
+        for model, count in models_used.items():
+            pct = (count / total_products) * 100
+            html_parts.append(f"""
+            <tr>
+                <td><strong>{model}</strong></td>
+                <td>{count}</td>
+                <td>{pct:.1f}%</td>
+            </tr>""")
+        
+        html_parts.append("""
+        </table>
+        
+        <h2>📦 Product Details</h2>
+        <table>
+            <tr>
+                <th>URL</th>
+                <th>Completeness</th>
+                <th>Quality</th>
+                <th>Retries</th>
+                <th>Missing Fields</th>
+                <th>Model</th>
+            </tr>""")
+        
+        # Sort products by completeness (lowest first for easier debugging)
+        products_sorted = sorted(products, key=lambda p: p.get('_metadata', {}).get('completeness_score', 1.0))
+        
+        for product in products_sorted:
+            url = product.get('url', 'N/A')
+            metadata = product.get('_metadata', {})
+            completeness = metadata.get('completeness_score', 0)
+            quality = metadata.get('extraction_quality', 'unknown')
+            retries = metadata.get('retry_count', 0)
+            model = metadata.get('model_used', 'unknown')
+            missing = metadata.get('missing_fields', {})
+            missing_req = len(missing.get('required', []))
+            missing_opt = len(missing.get('optional', []))
+            
+            quality_class = "success" if quality == 'high' else "warning" if quality == 'medium' else "error"
+            completeness_class = "success" if completeness > 0.7 else "warning" if completeness > 0.5 else "error"
+            
+            # Get page ID for debug file links
+            import hashlib
+            page_id = hashlib.md5(str(url).encode()).hexdigest()[:8]
+            debug_link = f'<a href="{page_id}_response.json" target="_blank">View Debug Files</a>'
+            
+            html_parts.append(f"""
+            <tr class="product-row" onclick="toggleDetails('{page_id}')">
+                <td><a href="{url}" target="_blank">{url[:50]}...</a></td>
+                <td class="{completeness_class}">{completeness:.1%}</td>
+                <td class="{quality_class}">{quality}</td>
+                <td>{retries}</td>
+                <td>{missing_req} req, {missing_opt} opt</td>
+                <td>{model}</td>
+            </tr>
+            <tr id="details-{page_id}" style="display:none;">
+                <td colspan="6">
+                    <div class="product-details">
+                        <strong>Missing Required:</strong> {', '.join(missing.get('required', [])[:10])}<br>
+                        <strong>Missing Optional:</strong> {', '.join(missing.get('optional', [])[:10])}<br>
+                        <strong>Schema Errors:</strong> {len(metadata.get('schema_errors', []))}<br>
+                        {debug_link}
+                    </div>
+                </td>
+            </tr>""")
+        
+        html_parts.append("""
+        </table>
+    </div>
+    <script>
+        function toggleDetails(pageId) {
+            const details = document.getElementById('details-' + pageId);
+            details.style.display = details.style.display === 'none' ? 'table-row' : 'none';
+        }
+    </script>
+</body>
+</html>""")
+        
+        html_content = ''.join(html_parts)
+        
+        with open(output_file, 'w', encoding='utf-8') as f:
+            f.write(html_content)
+        
+        print(f"\n{'='*60}")
+        print(f"✓ Debug report generated: {output_file}")
+        print(f"{'='*60}\n")
+        
+        return output_file
+
+
+def validate_config(config):
+    """
+    Validate configuration settings and warn about potential issues.
+    
+    Args:
+        config: Config module or object
+    """
+    warnings = []
+    
+    try:
+        max_retries = getattr(config, 'MAX_EXTRACTION_RETRIES', 2)
+        if max_retries > 3:
+            warnings.append(f"MAX_EXTRACTION_RETRIES ({max_retries}) > 3 may cause excessive API usage")
+        
+        detail_max_length = getattr(config, 'DETAIL_HTML_MAX_LENGTH', 50000)
+        if detail_max_length > 60000:
+            warnings.append(f"DETAIL_HTML_MAX_LENGTH ({detail_max_length}) may exceed Gemini token limits")
+        
+        max_tokens = getattr(config, 'MAX_TOKENS_PER_REQUEST', 30000)
+        if max_tokens > 50000:
+            warnings.append(f"MAX_TOKENS_PER_REQUEST ({max_tokens}) is very high - may cause API timeouts")
+        
+        min_completeness = getattr(config, 'MIN_COMPLETENESS_SCORE', 0.5)
+        if min_completeness < 0.3:
+            warnings.append(f"MIN_COMPLETENESS_SCORE ({min_completeness}) is very low - may accept poor extractions")
+        elif min_completeness > 0.9:
+            warnings.append(f"MIN_COMPLETENESS_SCORE ({min_completeness}) is very high - may retry excessively")
+        
+        if warnings:
+            print("\n⚠ Configuration Warnings:")
+            for warning in warnings:
+                print(f"  • {warning}")
+            print()
+    except Exception as e:
+        print(f"⚠ Could not validate config: {e}")
 
 
 # Example usage
@@ -3219,6 +5786,8 @@ async def main():
     # Import configuration
     try:
         import config
+        # Validate configuration
+        validate_config(config)
     except ImportError:
         print("⚠ Warning: config.py not found. Using default values.")
         # Fallback defaults if config.py doesn't exist
@@ -3292,6 +5861,15 @@ async def main():
                 extraction_schema=config.LISTING_SCHEMA,
                 wait_for_selector=config.WAIT_FOR_SELECTOR
             )
+            
+            # Generate debug report if debug mode enabled
+            try:
+                debug_mode = getattr(config, 'DEBUG_MODE', False)
+            except (ImportError, AttributeError):
+                debug_mode = os.getenv("DEBUG_MODE", "false").lower() == "true"
+            
+            if debug_mode:
+                scraper.generate_debug_report(products)
         else:
             # Option: Comprehensive crawl with detail extraction (RECOMMENDED)
             print("=" * 60)
@@ -3320,6 +5898,17 @@ async def main():
         print(f"\n{'=' * 60}")
         print(f"✓ Successfully scraped {len(products)} products with full details")
         print(f"✓ Saved to {config.OUTPUT_FILE}")
+        
+        # Generate debug report if debug mode enabled (for full mode, already done in scrape_all_products_with_details)
+        if config.SCRAPING_MODE == "listing_only":
+            try:
+                debug_mode = getattr(config, 'DEBUG_MODE', False)
+            except (ImportError, AttributeError):
+                debug_mode = os.getenv("DEBUG_MODE", "false").lower() == "true"
+            
+            if debug_mode:
+                scraper.generate_debug_report(products)
+        
         print(f"{'=' * 60}")
         
     finally:

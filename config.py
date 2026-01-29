@@ -55,12 +55,12 @@ MAX_LISTING_PAGES = 1  # Recommended: 100 for full crawl, 2-5 for testing
 # Maximum number of product detail pages to scrape concurrently
 # Higher = faster but more resource-intensive and may trigger rate limits
 # Lower = slower but more respectful to the server
-MAX_CONCURRENT_PRODUCTS = 3  # Recommended: 3-10 depending on server capacity
+MAX_CONCURRENT_PRODUCTS = 1  # Recommended: 3-10 depending on server capacity
 
 # Maximum total number of products to scrape (for testing)
 # Set to None or 0 to scrape all products found
 # Set to a number (e.g., 5) to limit scraping for testing
-MAX_PRODUCTS_TO_SCRAPE = 3  # Set to None for unlimited, or a number like 5 for testing
+MAX_PRODUCTS_TO_SCRAPE = 1  # Set to None for unlimited, or a number like 5 for testing
 
 # ============================================================================
 # TIMEOUTS AND DELAYS
@@ -96,6 +96,28 @@ MAX_RETRIES = 3
 # Retry delays: 2s, 4s, 8s, etc.
 RETRY_BACKOFF_BASE = 2
 
+# ============================================================================
+# VALIDATION & RETRY SETTINGS
+# ============================================================================
+
+# Enable validation and retry system for improved extraction quality
+ENABLE_VALIDATION = True
+
+# Minimum completeness score (0.0-1.0) - products below this will trigger retry
+# 0.5 = 50% of fields must be populated
+MIN_COMPLETENESS_SCORE = 0.5
+
+# Maximum number of additional validation retries (beyond API retries)
+# Each retry uses enhanced prompts focusing on missing fields
+MAX_EXTRACTION_RETRIES = 2
+
+# Backoff delays between validation retries (seconds)
+# Will use these delays in order: [2s, 5s] for retries 1 and 2
+RETRY_BACKOFF_SECONDS = [2, 5]
+
+# File to save products with low completeness scores for manual review
+FAILED_PRODUCTS_FILE = "failed_products.json"
+
 # Maximum HTML length to send to AI (characters)
 # Larger = more context but more tokens/cost and higher timeout risk
 # Smaller = less context but cheaper/faster and more reliable
@@ -126,15 +148,103 @@ USE_TEXT_EXTRACTION_FOR_LISTINGS = True  # Recommended: True for 60-70% token sa
 USE_HTML_FOR_PRODUCT_DETAILS = True  # Recommended: True to preserve all product data
 
 # ============================================================================
+# HTML FILTERING STRATEGY
+# ============================================================================
+
+# Listing pages: aggressive filtering (goal: find product links cheaply)
+LISTING_HTML_MAX_LENGTH = 20000
+LISTING_USE_TEXT_EXTRACTION = True
+LISTING_STRIP_ATTRIBUTES = True
+
+# Detail pages: conservative filtering (goal: keep all product data)
+# Uses intelligent 3-tier priority system instead of hard limits
+DETAIL_HTML_MAX_LENGTH = 50000  # Soft limit, will use 3-tier priority system
+DETAIL_USE_TEXT_EXTRACTION = False  # NEVER convert to text for details
+DETAIL_PRESERVE_ATTRIBUTES = [
+    'data-*',  # data-price, data-sku, data-stock, etc. (wildcard - preserve ALL data-*)
+    'itemtype', 'itemprop', 'itemscope',  # schema.org
+    'content', 'property',  # meta tags
+    'src', 'srcset', 'data-src', 'alt',  # images
+    'href', 'data-href',  # links
+    'value', 'data-value',  # form inputs
+    'class', 'id'  # for semantic meaning
+]
+DETAIL_KEEP_TAGS = [
+    'div', 'section', 'article',  # containers
+    'h1', 'h2', 'h3', 'h4', 'span', 'p',  # text content
+    'img', 'picture', 'source',  # images
+    'meta', 'link',  # metadata
+    'table', 'tr', 'td', 'th',  # specs often in tables
+    'ul', 'ol', 'li',  # lists
+    'select', 'option', 'input', 'button',  # variant pickers
+    'script[type="application/ld+json"]'  # structured data
+]
+
+# ============================================================================
+# TOKEN OPTIMIZATION
+# ============================================================================
+
+# Maximum tokens per request (rough estimate: 1 token ≈ 4 characters)
+MAX_TOKENS_PER_REQUEST = 30000
+
+# Use two-pass strategy for very large pages
+# Pass 1: Critical sections only, Pass 2: Secondary sections if Pass 1 completeness < 70%
+USE_TWO_PASS_FOR_LARGE_PAGES = True
+
+# ============================================================================
+# SITE STRUCTURE ANALYSIS
+# ============================================================================
+
+# Enable automatic site structure analysis to detect patterns and improve extraction
+ANALYZE_SITE_STRUCTURE = True
+
+# Cache file for site hints (per domain)
+SITE_HINTS_CACHE_FILE = "site_hints_cache.json"
+
+# ============================================================================
+# EDGE CASE HANDLING
+# ============================================================================
+
+# Extract product data from JavaScript variables (window.productData, etc.)
+EXTRACT_JS_PRODUCT_DATA = True
+
+# Expand image galleries before extraction (experimental, can be slow)
+EXPAND_IMAGE_GALLERIES = False
+
+# Wait time for JavaScript to render after page load (seconds)
+WAIT_FOR_JS_RENDER = 3
+
+# Detect and handle geo-restrictions / regional variants
+DETECT_GEO_RESTRICTIONS = True
+
+# ============================================================================
 # OUTPUT CONFIGURATION
 # ============================================================================
 
 # Output file name for scraped products
 OUTPUT_FILE = "products.json"
 
-# Debug: Save filtered HTML for inspection
-# Set to True to save filtered HTML to filtered_html_debug.html
-DEBUG_HTML = False  # Set to True to enable debug HTML output
+# ============================================================================
+# DEBUG MODE
+# ============================================================================
+
+# Enable comprehensive debug mode for troubleshooting extraction issues
+# When True, saves detailed debug information to help diagnose why extraction fails
+DEBUG_MODE = True  # Set to True when testing new sites
+
+# Directory for debug output files
+DEBUG_OUTPUT_DIR = "debug_output/"
+
+# Debug output options (all require DEBUG_MODE = True)
+DEBUG_SAVE_HTML = True  # Save the HTML sent to AI
+DEBUG_SAVE_PROMPTS = True  # Save exact prompts sent to Gemini
+DEBUG_SAVE_RESPONSES = True  # Save raw AI responses
+DEBUG_SAVE_FILTERED_HTML = True  # Save filtered HTML before/after
+DEBUG_SAVE_STRUCTURED_DATA = True  # Save extracted schema.org/JSON-LD
+DEBUG_VERBOSE_LOGGING = True  # Print detailed logs to console
+
+# Legacy debug setting (kept for backwards compatibility)
+DEBUG_HTML = False  # Set to True to enable debug HTML output (deprecated, use DEBUG_MODE instead)
 
 # ============================================================================
 # EXTRACTION SCHEMAS

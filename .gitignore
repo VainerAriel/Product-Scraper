@@ -24,6 +24,12 @@ ENV/
 
 # Output files
 products.json
+failed_products.json
+site_hints_cache.json
+
+# Debug output
+debug_output/
+filtered_html_debug.html
 *.json.bak
 *.json
 *.txt
